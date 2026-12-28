@@ -33,6 +33,46 @@ cline auth -p openai-compatible -m gpt-oss-20b \
 HANDOFF_PROVIDER=lcgptossl handoff do <slug>
 ```
 
+### Open WebUI and multiple local GGUF models
+
+The user service can run llama.cpp in router mode:
+
+```ini
+ExecStart=%h/dev/monolith/local-implementer/tools/llamacpp-serve foreground-router
+```
+
+The router publishes stable model IDs (`gpt-oss-20b`, `gemma-4-12b`, and
+`bonsai-2-27b-pq2_0`) from the GGUF files under `~/.cache/agent-handoff/models`. Open WebUI connects to
+the same OpenAI-compatible `/v1` URL used for a single model. `--models-max 1` is mandatory on
+this 16 GB GPU: all models are visible, but only the selected model is resident. Selecting another
+model unloads the current child before loading the next one. Models already registered in
+llama.cpp's own cache are also advertised by the router.
+
+Built-in llama.cpp agent tools are enabled with `--tools all`, but they do not execute on the
+host. `--tools-runtime docker:alpine:3.23` creates a reusable sandbox container for tool calls and
+removes it when llama-server exits. Override the tool list or runtime with
+`LLAMACPP_ROUTER_TOOLS` and `LLAMACPP_ROUTER_TOOLS_RUNTIME`; do not set the runtime to `none` on
+the unauthenticated tailnet endpoint.
+
+The built-in llama.cpp UI remains available at `http://localhost:8071/`. This is separate
+from Open WebUI; both interfaces use the same router and model inventory.
+
+The Bonsai Q2_0 model was removed; use `bonsai-2-27b-pq2_0` for the 128K text-only profile.
+Contexts are written to `~/.cache/agent-handoff/llamacpp-router.ini`. The calibrated gpt-oss
+context is retained, Ornith 1.5 Q8_0 uses 131072 with Flash Attention, and other models start
+conservatively at 32768. Override a model's context by writing a numeric value to
+`~/.cache/agent-handoff/llamacpp.context.<model-id>` and restarting `monolith-llama.service`.
+
+Useful checks:
+
+```bash
+tools/llamacpp-serve status
+curl -s http://127.0.0.1:8071/v1/models | python3 -m json.tool
+```
+
+The separate `monolith-llama-tailnet.service` remains a transport-only proxy. It forwards the
+same port from the Tailscale address to loopback and never selects or loads a model.
+
 Serve it with **llama.cpp rather than ollama**. On identical weights and tool schemas, ollama
 returns HTTP 500 for tool calls its own model generated: 2/5 malformed against 8/8, and 1/3
 correct patches against 4/4. Throughput is the same either way, so there is nothing to trade off.

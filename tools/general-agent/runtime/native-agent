@@ -1,0 +1,1645 @@
+#!/usr/bin/env python3
+"""native-agent — the implementation loop, owned by the harness instead of rented.
+
+    tools/native-agent --repo DIR --schema FILE --result FILE --log FILE \\
+        --system TEXT --prompt TEXT [--max-turns 40]
+
+WHY
+
+The harness already owns the plan, the prompt layers, the gates, the verification and the journal.
+The loop was the one rented part, and measurement kept arriving at fixes that could not be applied
+through it:
+
+  - dropping tools for the report turn measured 100% reporting against 44% with them registered,
+    and no client here exposes per-turn tool selection
+  - the client's system prompt and 25-tool schema add ~8k tokens to every request, invisible in
+    anything it logs, and conversation depth is what correlates with discarded output
+  - one round made 117 requests and 143k prompt tokens for a six-file change; that is loop
+    granularity, not the model needing 117 turns
+
+This is not a replacement for Cline. It is a second provider, so the two can be compared on the
+same plans, and so a bad idea here is reversible.
+
+WHAT IT CONTROLS THAT A CLIENT DOES NOT
+
+  the tool set          five tools, not twenty-five
+  the report turn       tools are REMOVED for it, which is the single largest measured effect
+  sampling              per turn, not per server
+  the turn budget       and what happens when it runs out
+  the context           it can refuse to overflow rather than discovering it afterwards
+
+EVENT LOG COMPATIBILITY
+
+The log is written in Cline's event shape on purpose. tools/journal, tools/final-turn-shape and
+tools/replay-final-turn all mine that format, and a native loop that logged its own dialect would
+silently drop out of every existing measurement.
+
+SAFETY
+
+run_commands executes arbitrary shell in the repository, exactly as the rented loop did. Nothing
+here sandboxes that, and the guidance is unchanged: run against a git worktree with its own
+database, never a live one.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import pathlib
+import re
+import selectors
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+
+# The model's own directory, and the only place outside the plan's file list it may create
+# anything. templates/agent-rules.md has said so for a long time; nothing enforced it, and two of
+# four `wide` rounds were rejected for writing tmp/test_*.php and verify.sh instead. The tool now
+# creates it, names it in its own description, and steers writes there.
+SCRATCH = ".handoff/scratch"
+
+# Commands the agent rules forbid, enforced rather than requested. "Do not create git commits, do
+# not amend, do not stash, do not run git checkout or git reset" has been in the instructions
+# throughout; an instruction is not a mechanism, which round 16 measured at n=20 per arm.
+FORBIDDEN = re.compile(
+    r"\bgit\s+(commit|push|amend|stash|checkout|reset|rebase|cherry-pick|clean)\b")
+
+TOOL_TIMEOUT = 120
+OUTPUT_CAP = 20000
+# A file bigger than the cap is not readable in one call, and for three rounds there was no second
+# call that could reach the rest of it: `read_files` took a path and nothing else, so every byte
+# past OUTPUT_CAP was unreachable by any tool the model had. A 1,052-line component whose insertion
+# anchors sat at lines 871 and 914 cost three rounds and ~25 minutes of GPU to an unsatisfiable
+# loop — 66 searches, 8 whole-file reads, 0 writes — while the model's own reasoning asked for the
+# thing that did not exist: "let's open around 860-900 lines again". `start`/`end` are that thing.
+READ_WINDOW = 400
+# Held back from the loop so a round that runs long still ends with a report rather than an
+# overflow. A usable tree with an account beats a full window every time.
+RESERVE_FOR_REPORT = 4096
+
+# How many times to re-ask a completion llama.cpp could not parse. See call_model_retrying for the
+# evidence; three is chosen because the fault ran at roughly 1% per completion, so a second failure
+# on the same turn is already unlikely and a third is not worth waiting for.
+PEG_RETRIES = 3
+# The server's own words for the fault, from the 500 body:
+#   "The model produced output that does not match the expected peg-native format"
+# Matching the parser's name rather than the sentence, which upstream may reword.
+PEG_MARKER = "peg-native"
+# How many times to ask for the report when the answer carries no JSON object. Two, because the
+# second ask says what was wrong with the first and a third has nothing new to add.
+REPORT_ATTEMPTS = 2
+
+# What a pruned read result is replaced with. It says the content is gone and how to get it back,
+# because a model that does not know it may re-read will work from memory instead.
+SUPERSEDED = ("[the earlier contents of {paths} are omitted here: you rewrote {this} at turn "
+              "{turn}, so what was read is no longer what is on disk. Read the file again if you "
+              "need its current contents.]")
+
+
+def emit(log, kind: str, event: dict) -> None:
+    log.write(json.dumps({"type": kind, "event": event} if kind == "agent_event" else
+                         {"type": kind, **event}) + "\n")
+    log.flush()
+
+
+# ------------------------------------------------------------------------------------------------
+# tools
+
+
+DISABLED: set[str] = set()
+
+
+def _typedef_renderer():
+    """tools/schema-typedef's renderer, loaded once.
+
+    Raises if it cannot be loaded. Falling back to the schema would be worse than failing: the arm
+    would run as the control, produce a full set of results, and be recorded as having tested
+    something it never tested. This project has already discarded 25 runs to that class of
+    mistake, and a silent fallback is how it happens.
+    """
+    global _TYPEDEF
+    if _TYPEDEF is None:
+        import importlib.machinery
+        import importlib.util
+        path = pathlib.Path(__file__).resolve().parent / "schema-typedef"
+        spec = importlib.util.spec_from_loader(
+            "schema_typedef", importlib.machinery.SourceFileLoader("schema_typedef", str(path)))
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _TYPEDEF = module.typedef
+    return _TYPEDEF
+
+
+_TYPEDEF = None
+
+
+def render_schema_for_prompt(schema: dict) -> str:
+    """How the report's shape is shown to the model: JSON Schema, or a type definition.
+
+    Only the report-turn prompt, which is prose the harness renders itself. 762 tokens -> 339 on
+    the real schema, with every property, enum value and description preserved -- the fidelity
+    requirement is not decoration, it is what separates a saving from an information cut, and the
+    first hand-written type definition here failed it while reporting a better ratio because of it.
+    """
+    if os.environ.get("NATIVE_TYPEDEF"):
+        return _typedef_renderer()(schema)
+    return json.dumps(schema, indent=2)
+
+
+def tool_schemas(include_report: bool, schema: dict) -> list[dict]:
+    tools = [
+        {"type": "function", "function": {
+            "name": "read_files",
+            "description": ("Read files from the repository. A large file is truncated unless "
+                            "you window it: pass `start` and `end` (1-based, inclusive) to read "
+                            "one part of it. Line numbers printed by `search` can be used "
+                            "directly, so search for a declaration and then read around it."),
+            "parameters": {"type": "object", "required": ["files"], "properties": {
+                "files": {"type": "array", "items": {"type": "object", "properties": {
+                    "path": {"type": "string"},
+                    "start": {"type": "integer",
+                              "description": "first line to read, 1-based and inclusive"},
+                    "end": {"type": "integer",
+                            "description": "last line to read, inclusive"}}}}}}}},
+        {"type": "function", "function": {
+            "name": "search",
+            "description": ("Search the repository for a regular expression, printing "
+                            "file:line:text. `query` is a REGEX: escape ( ) [ ] . * + ? | with a "
+                            "backslash to match them literally — `moveItem\\(`, not `moveItem(`."),
+            "parameters": {"type": "object", "required": ["query"], "properties": {
+                "query": {"type": "string"}, "path": {"type": "string"}}}}},
+        {"type": "function", "function": {
+            "name": "symbols",
+            "description": ("List what a file declares and the exact line range of each — "
+                            "`method reorderAllocation lines 359-402`. Use this before editing a "
+                            "large existing file: it gives the END of a declaration, which "
+                            "`search` cannot, so 'insert after the whole of X' needs no counting."),
+            "parameters": {"type": "object", "required": ["path"], "properties": {
+                "path": {"type": "string"}}}}},
+        {"type": "function", "function": {
+            "name": "write_file",
+            "description": ("Write a file in full. Creates it if absent, replaces it if "
+                            f"present. Use {SCRATCH}/ for temporary experiments."),
+            "parameters": {"type": "object", "required": ["path", "content"], "properties": {
+                "path": {"type": "string"}, "content": {"type": "string"}}}}},
+        {"type": "function", "function": {
+            "name": "replace_in_file",
+            "description": ("Replace one exact occurrence of `old` with `new` in a file. "
+                            "Fails if `old` is absent or appears more than once."),
+            "parameters": {"type": "object", "required": ["path", "old", "new"], "properties": {
+                "path": {"type": "string"}, "old": {"type": "string"}, "new": {"type": "string"}}}}},
+        {"type": "function", "function": {
+            "name": "run_commands",
+            "description": ("Run shell commands in the repository root and return their "
+                            "output. git commands that change history are refused."),
+            "parameters": {"type": "object", "required": ["commands"], "properties": {
+                "commands": {"type": "array", "items": {"type": "string"}}}}}},
+    ]
+    # An ARM, not a default. Enabling it by editing the tool list would change harness_tree, and
+    # two arms with different trees are not comparable -- which this project has already had to
+    # throw away 25 runs to learn. An environment variable keeps the tree identical.
+    if not os.environ.get("NATIVE_SYMBOLS"):
+        tools = [t for t in tools if t["function"]["name"] != "symbols"]
+    tools = [t for t in tools if t["function"]["name"] not in DISABLED]
+    # Deliberately NOT touched by the typedef arm, and this was measured rather than assumed.
+    # Moving the prose into the description and stripping it from `parameters` was built, measured
+    # at 632 -> 727 tokens, and removed: `parameters` must stay a JSON Schema because it is what
+    # llama.cpp turns into the tool-call grammar, so a type definition beside it restates the same
+    # shape twice. The tools block rides on every request, so +95 tokens x 40-80 turns swamps the
+    # ~423 the report prompt saves once. The saving is only available where the schema is shown as
+    # PROSE and the harness owns the rendering -- see render_schema_for_prompt.
+    if include_report and "submit_report" not in DISABLED:
+        tools.append({"type": "function", "function": {
+            "name": "submit_report",
+            "description": "Submit the completion report. Call this when the work is finished.",
+            "parameters": schema}})
+    return tools
+
+
+class ToolFault(Exception):
+    """The harness failed, not the model.
+
+    The distinction is the entire point of this layer. Without it every tool-layer defect arrives
+    as a rejected round with a damaged tree, indistinguishable from the model writing nonsense —
+    which is how six separate instrument faults were attributed to the model in a single day
+    before anyone checked. A fault raised here is logged with its own class and says whose it is.
+    """
+
+    def __init__(self, kind: str, detail: str) -> None:
+        super().__init__(detail)
+        self.kind = kind
+        self.detail = detail
+
+
+WRITABLE: set[str] = set()
+READONLY: set[str] = set()
+
+
+def check_writable(repo: pathlib.Path, path: pathlib.Path) -> None:
+    """Refuse a write the gates would reject anyway, on the turn it happens.
+
+    Two rules, both already enforced after the fact and both cheaper enforced now:
+
+      - a file under '## Files to read, not modify' must come back byte-identical. A reviewer
+        writes the tests before the run and lists them here; editing them is the implementer
+        marking its own work, and the round is lost when the gate notices.
+      - a file the plan does not name is a scope violation. Two of four `wide` rounds were
+        rejected for tmp/test_*.php and verify.sh, one of them with 11 of 11 criteria met.
+
+    Silence when the lists are unknown. A tool that refuses everything because nobody told it what
+    was allowed is worse than one that refuses nothing.
+    """
+    try:
+        rel = str(path.relative_to(repo.resolve()))
+    except ValueError:
+        return
+    if rel in READONLY:
+        raise ToolFault("scope", f"{rel} is listed under 'Files to read, not modify'; "
+                                 "it must come back byte-identical and may not be edited")
+    if WRITABLE and rel not in WRITABLE and not rel.startswith(SCRATCH + "/"):
+        raise ToolFault("scope", f"{rel} is not in the plan's 'Files to touch'; "
+                                 f"put anything else under {SCRATCH}/, which is yours")
+
+
+def resolve(repo: pathlib.Path, raw: str) -> pathlib.Path:
+    """Resolve a model-supplied path, and refuse anything that leaves the repository.
+
+    `repo / path.lstrip("/")` was the previous behaviour and it silently rewrites `/etc/hosts` to
+    `<repo>/etc/hosts`, which is not an error and not what was asked — the worst combination. `..`
+    escapes were unhandled entirely.
+    """
+    text = str(raw)
+    root = repo.resolve()
+    # An absolute path is treated as absolute and then checked, NOT stripped to a relative one.
+    # Stripping is what the docstring above warns against and what the first version of this
+    # function did anyway: /etc/evil.txt became <repo>/etc/evil.txt and reported success, so the
+    # model was told its write landed somewhere it did not.
+    candidate = (pathlib.Path(text) if text.startswith("/") else repo / text).resolve()
+    if candidate != root and root not in candidate.parents:
+        raise ToolFault("scope", f"{text} resolves outside the repository; refusing")
+    return candidate
+
+
+def read_text_strict(path: pathlib.Path) -> str:
+    """Decode strictly, and refuse what cannot be decoded.
+
+    `errors="replace"` is the tempting default and it is lossy in silence: the file comes back with
+    U+FFFD where the bytes were, the model edits that version, writes it back, and the corruption
+    is now real and attributed to the model. Nothing in the tree, the gates or the log would say
+    otherwise.
+    """
+    raw = path.read_bytes()
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise ToolFault("encoding",
+                        f"{path.name} is not valid UTF-8 ({error.reason} at byte {error.start}); "
+                        "refusing to read it rather than silently replacing characters") from error
+
+
+def atomic_write(path: pathlib.Path, content: str) -> None:
+    """Write via a temporary file and rename, then confirm what landed.
+
+    Two classes closed at once. A process killed mid-write leaves a truncated file that looks
+    exactly like a model truncating its own output — the rename makes the write all-or-nothing, so
+    that cannot happen. And re-reading afterwards turns "the disk did something else" from an
+    invisible corruption into a named fault.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".native-tmp")
+    try:
+        tmp.write_text(content, encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError as error:
+        tmp.unlink(missing_ok=True)
+        raise ToolFault("io", f"could not write {path.name}: {error}") from error
+
+    landed = path.read_text(encoding="utf-8", errors="replace")
+    if landed != content:
+        raise ToolFault("postcondition",
+                        f"{path.name} does not contain what was written "
+                        f"({len(content)} bytes requested, {len(landed)} on disk)")
+
+
+# A syntax checker per extension, run after a write. Each must be a pure parse check that touches
+# nothing and returns non-zero on a broken file. Anything absent from the machine is skipped.
+SYNTAX_CHECKS = {
+    ".php": ["php", "-l"],
+    # NOT `python3 -m py_compile`, which writes __pycache__/<name>.pyc next to the file it checks.
+    # That would have the gate create the litter it exists to prevent: an unnamed file appearing in
+    # the tree, charged to the model, on a plan that never mentioned Python. Verified by running it.
+    # `compile()` parses and returns without touching the disk.
+    ".py": ["python3", "-c",
+            "import sys; compile(open(sys.argv[1]).read(), sys.argv[1], 'exec')"],
+    ".sh": ["bash", "-n"],
+    ".bash": ["bash", "-n"],
+}
+
+
+def syntax_note(path: pathlib.Path) -> str:
+    """Parse what was just written, and say so in the tool result if it is broken.
+
+    This is a POSTCONDITION, not an instruction, and the distinction is the whole point.
+    docs/local-models.md records an arm that told the model to run the syntax checker after every
+    write: n=20 per side, damage identical at 5/20, 38% slower, 37% more tokens. Instructions are
+    not a mechanism. Running the check in the tool is.
+
+    What it targets, from an observed round: forced into whole-file writes, the model rendered its
+    addition in DIFF syntax -- every new line prefixed with `+`, the context line with a literal
+    space -- and wrote that into the .php file. One parse error at line 67 made every one of the
+    nine functional criteria fail, because each one loads the file first. The round scored 2 of 11
+    and stayed broken through a second attempt, since nothing told the model the file would not
+    parse. It cost 394 seconds and 71 model requests.
+
+    The file is NOT reverted. A write that parses badly may still be most of the work, and the
+    model is the thing best placed to fix it -- it just has to be told.
+    """
+    command = SYNTAX_CHECKS.get(path.suffix)
+    if not command or not shutil.which(command[0]):
+        return ""
+    try:
+        done = subprocess.run(command + [str(path)], capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.SubprocessError):
+        # A checker that will not run is not evidence about the file, so say nothing rather than
+        # reporting a syntax error the file may not have.
+        return ""
+    if done.returncode == 0:
+        return ""
+    detail = (done.stdout + done.stderr).strip().splitlines()
+    return ("\nWARNING: the file does not parse. " +
+            (detail[0] if detail else f"{command[0]} exited {done.returncode}") +
+            "\nFix it before doing anything else; every check that loads this file will fail.")
+
+
+def clamp(text: str) -> str:
+    if len(text) <= OUTPUT_CAP:
+        return text
+    return text[:OUTPUT_CAP] + f"\n[... {len(text) - OUTPUT_CAP} bytes truncated]"
+
+
+def _signal_group(process: subprocess.Popen, signum: int) -> None:
+    try:
+        os.killpg(process.pid, signum)
+    except ProcessLookupError:
+        pass
+
+
+def run_process_group_bounded(argv: list[str], cwd: pathlib.Path, timeout: float,
+                              term_grace: float = 0.5, cleanup_grace: float = 0.5) -> dict:
+    """Run argv in a new process group, drain output, and kill all descendants on timeout."""
+    process = subprocess.Popen(argv, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                               start_new_session=True)
+    selector = selectors.DefaultSelector()
+    streams = {process.stdout: bytearray(), process.stderr: bytearray()}
+    for stream in streams:
+        os.set_blocking(stream.fileno(), False)
+        selector.register(stream, selectors.EVENT_READ)
+    started = time.monotonic()
+    deadline = started + timeout
+    cleanup_deadline = deadline + term_grace + cleanup_grace
+    term_deadline = None
+    timed_out = False
+    killed = False
+    try:
+        while selector.get_map():
+            now = time.monotonic()
+            if not timed_out and now >= deadline:
+                timed_out = True
+                term_deadline = now + term_grace
+                _signal_group(process, signal.SIGTERM)
+            if timed_out and not killed and now >= term_deadline:
+                killed = True
+                _signal_group(process, signal.SIGKILL)
+            if now >= cleanup_deadline:
+                break
+            wake = min(cleanup_deadline,
+                       term_deadline if timed_out and not killed else cleanup_deadline)
+            for key, _ in selector.select(max(0, min(0.1, wake - now))):
+                stream = key.fileobj
+                try:
+                    chunk = os.read(stream.fileno(), 65536)
+                except BlockingIOError:
+                    continue
+                if not chunk:
+                    selector.unregister(stream)
+                elif len(streams[stream]) < OUTPUT_CAP:
+                    room = OUTPUT_CAP - len(streams[stream])
+                    streams[stream].extend(chunk[:room])
+    finally:
+        if timed_out:
+            _signal_group(process, signal.SIGKILL)
+        selector.close()
+        for stream in streams:
+            stream.close()
+        if process.poll() is None:
+            try:
+                process.wait(timeout=max(0.05, cleanup_deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                _signal_group(process, signal.SIGKILL)
+        try:
+            process.wait(timeout=0.1)
+        except subprocess.TimeoutExpired:
+            pass
+    return {
+        "returncode": process.returncode,
+        "stdout": streams[process.stdout].decode("utf-8", errors="replace"),
+        "stderr": streams[process.stderr].decode("utf-8", errors="replace"),
+        "timed_out": timed_out,
+        "duration_ms": round((time.monotonic() - started) * 1000, 2),
+    }
+
+
+def bounded_search_output(text: str) -> str:
+    """Keep later file hits visible when a matching line is minified."""
+    rendered = []
+    for line in text.splitlines(keepends=True):
+        match = re.match(r"^(.*?:\d+:)(.*)$", line.rstrip("\r\n"))
+        if match and len(match.group(2)) > 240:
+            ending = "\n" if line.endswith("\n") else ""
+            rendered.append(match.group(1) +
+                            "[long matching line omitted; read this file at this line]" + ending)
+        else:
+            rendered.append(line)
+    return clamp("".join(rendered))
+
+
+def plain(query: str) -> str:
+    """The same search, with the regex metacharacters escaped.
+
+    Offered in the error rather than applied silently: a model that meant `moveItem\\(int` gets a
+    working alternative to copy, and one that meant a real pattern is not second-guessed.
+    """
+    return re.sub(r"([(){}\[\].*+?|^$\\])", r"\\\1", query)
+
+
+def read_window(item: dict, label: str, body: str) -> str:
+    """One file, whole or windowed, with a truncation note that names the remedy.
+
+    `start` and `end` are 1-based and inclusive, matching what `search` prints, so a model can
+    take a line number straight from a match and read around it.
+
+    The note matters as much as the window. The old one said `[... 18204 bytes truncated]`, which
+    tells a model it lost something but not that anything can be done about it — and nothing
+    could, so it re-issued the identical call three times over. A truncation notice that does not
+    name a remedy trains exactly that loop.
+    """
+    lines = body.splitlines()
+    total = len(lines)
+    start, end = item.get("start"), item.get("end")
+    windowed = isinstance(start, int) or isinstance(end, int)
+
+    if windowed:
+        first = max(1, start if isinstance(start, int) else 1)
+        last = min(total, end if isinstance(end, int) else first + READ_WINDOW - 1)
+        if first > total:
+            return (f"--- {label} ---\n(start {first} is past the end; the file has "
+                    f"{total} lines)")
+        text = "\n".join(lines[first - 1:last])
+        head = f"--- {label} (lines {first}-{last} of {total}) ---"
+        note = ""
+        if last < total:
+            note = f"\n[lines {last + 1}-{total} not shown; read them with start/end]"
+        return f"{head}\n{text}{note}"
+
+    if len(body) <= OUTPUT_CAP:
+        return f"--- {label} ---\n{body}"
+
+    # Cut on a line boundary so the window's last line is whole, and so the number in the note is
+    # a line a follow-up call can actually ask for. The budget is short of OUTPUT_CAP by more than
+    # the note's own length, because the note is appended and then the whole result passes through
+    # clamp(): filling the cap with content deletes the very sentence that says what to do next.
+    # The selftest caught this on the first run, which is the case for writing it first.
+    shown, size = 0, 0
+    for line in lines:
+        if size + len(line) + 1 > OUTPUT_CAP - 700:
+            break
+        size += len(line) + 1
+        shown += 1
+    return (f"--- {label} (lines 1-{shown} of {total}) ---\n"
+            + "\n".join(lines[:shown])
+            + f"\n[{total - shown} more lines. This file is too big to read at once: call "
+              f"read_files again with start and end to see any part of it, for example "
+              f'{{"path": "{label}", "start": {shown + 1}, "end": {min(total, shown + READ_WINDOW)}}}.'
+              f" Line numbers from `search` can be used directly.]")
+
+
+def run_tool(repo: pathlib.Path, name: str, args: dict) -> str:
+    try:
+        if name == "read_files":
+            out = []
+            for item in args.get("files") or []:
+                path = resolve(repo, item.get("path", ""))
+                if not path.exists():
+                    out.append(f"--- {item.get('path')} ---\n(no such file)")
+                    continue
+                # Deliberately NOT line-numbered. The rented loop returns numbered lines, and a
+                # model wrote the gutter back into a file — `  1 | # Add a discount` — corrupting
+                # it. Content in, content out.
+                out.append(read_window(item, item.get("path"), read_text_strict(path)))
+            return clamp("\n\n".join(out) or "(no files requested)")
+
+        if name == "search":
+            query = str(args.get("query", ""))
+            where = str(args.get("path") or ".")
+            command = ["grep", "-rnE"]
+            if pathlib.PurePosixPath(where) == pathlib.PurePosixPath("."):
+                command.extend(f"--exclude-dir={item}" for item in
+                               ("vendor", "node_modules", ".git", ".handoff"))
+            proc = subprocess.run([*command, "--", query, where], cwd=repo,
+                                  capture_output=True, text=True, timeout=TOOL_TIMEOUT)
+            # grep exits 1 for "no matches" and 2+ for "I could not run that". Collapsing both
+            # into "no matches" is how an unbalanced paren in a query — `moveOption(`, an invalid
+            # regex — was reported to the model as a definitive absence. It believed it, searched
+            # around the answer for ten turns, and never learned the tool had failed. An error
+            # returned as a negative result is the same fault this whole harness exists to refuse.
+            if proc.returncode >= 2:
+                detail = (proc.stderr or "").strip().splitlines()
+                return (f"error: the search pattern is not valid: "
+                        f"{detail[0] if detail else f'grep exited {proc.returncode}'}\n"
+                        f"This is NOT 'no matches' — the search never ran. `query` is a regular "
+                        f"expression, so ( ) [ ] . * + ? | need a backslash to be matched "
+                        f"literally. This query would work: {plain(query)}")
+            return bounded_search_output(proc.stdout or f"no matches for {query!r}")
+
+        if name == "symbols":
+            tool = pathlib.Path(__file__).resolve().parent / "symbols"
+            done = subprocess.run([sys.executable, str(tool), str(args.get("path", "")),
+                                   "--repo", str(repo)],
+                                  capture_output=True, text=True, timeout=TOOL_TIMEOUT)
+            # Exit 2 is "could not read this language", which is a real answer and not an error the
+            # model should treat as a broken tool. Pass its own words through either way.
+            return clamp((done.stdout or "") + (done.stderr or "") or "(no output)")
+
+        if name == "write_file":
+            path = resolve(repo, args["path"])
+            check_writable(repo, path)
+            content = args.get("content") or ""
+            atomic_write(path, content)
+            where = path.relative_to(repo.resolve())
+            return (f"wrote {where} ({len(content)} bytes, {content.count(chr(10)) + 1} lines)"
+                    + syntax_note(path))
+
+        if name == "replace_in_file":
+            path = resolve(repo, args["path"])
+            check_writable(repo, path)
+            if not path.exists():
+                return f"error: {args['path']} does not exist"
+            body = read_text_strict(path)
+            old = args.get("old") or ""
+            hits = body.count(old)
+            # Refusing an ambiguous match is the whole value of this tool over a patch grammar:
+            # the failure is reported on the turn it happens, not discovered in the diff.
+            if hits == 0:
+                return f"error: `old` not found in {args['path']}; the file is unchanged"
+            if hits > 1:
+                return f"error: `old` appears {hits} times in {args['path']}; make it unique"
+            atomic_write(path, body.replace(old, args.get("new") or "", 1))
+            return f"replaced 1 occurrence in {args['path']}" + syntax_note(path)
+
+        if name == "run_commands":
+            out = []
+            for command in args.get("commands") or []:
+                if FORBIDDEN.search(command):
+                    out.append(f"$ {command}\nrefused: the plan forbids git history changes; "
+                               "leave every change uncommitted in the working tree\n(exit 1)")
+                    continue
+                # A timeout is caught HERE, per command, not by the handler around the whole tool.
+                #
+                # It used to propagate: one slow command threw away the output of every command
+                # that had already succeeded, which command had hung, and its partial output. The
+                # model got `error: run_commands timed out` and nothing else. Both accepted rounds
+                # on real work ran 17 and 20 commands in a single batch during verification, so one
+                # slow test suite would have discarded the entire verification report.
+                #
+                # The rule, borrowed from deepseek-harness's defensive-patterns: report orthogonal
+                # outcomes independently. Timing out and what was produced before it are separate
+                # facts, and nesting one inside the other loses both.
+                proc = run_process_group_bounded(
+                    ["bash", "-o", "pipefail", "-c", command], repo, TOOL_TIMEOUT)
+                if proc["timed_out"]:
+                    partial = proc["stdout"] + proc["stderr"]
+                    out.append(f"$ {command}\n{partial}"
+                               f"(TIMED OUT after {TOOL_TIMEOUT}s and was killed. Any output above "
+                               f"is partial, and there is no exit code because it never finished.)")
+                    remaining = (args.get("commands") or [])[len(out):]
+                    if remaining:
+                        out.append("(not run, because the command before them timed out: "
+                                   + ", ".join(repr(c) for c in remaining) + ")")
+                    break
+                body = proc["stdout"] + proc["stderr"]
+                out.append(f"$ {command}\n{body}(exit {proc['returncode']})")
+            return clamp("\n\n".join(out) or "(no commands)")
+
+    except ToolFault:
+        raise
+    except subprocess.TimeoutExpired:
+        return f"error: {name} timed out after {TOOL_TIMEOUT}s"
+    except Exception as error:  # noqa: BLE001 — a tool fault is a result the model must see
+        raise ToolFault("io", f"{name} failed: {type(error).__name__}: {error}") from error
+    return f"error: unknown tool {name}"
+
+
+# ------------------------------------------------------------------------------------------------
+# the loop
+
+
+def analysable_args(name: str, parsed: dict) -> dict:
+    """The fields an analysis tool needs, without the file contents that force truncation.
+
+    Deliberately narrow. `write_file` carries a whole file in `content` and `replace_in_file`
+    carries two fragments of one; none of that tells you anything about how a round spent its
+    turns, and including it is what made the logged argument unreadable.
+    """
+    args: dict = {}
+    path = parsed.get("path")
+    if isinstance(path, str):
+        args["path"] = path
+    files = parsed.get("files")
+    if isinstance(files, list):
+        args["paths"] = [f.get("path") for f in files
+                         if isinstance(f, dict) and isinstance(f.get("path"), str)]
+        # Whether a read was windowed is the difference between "read the file again" and "read
+        # the part it could not reach before". Three rounds of identical whole-file reads looked
+        # like ordinary repetition in the logs precisely because this was not recorded.
+        windows = [f"{f.get('start', '')}-{f.get('end', '')}" for f in files
+                   if isinstance(f, dict) and (f.get("start") or f.get("end"))]
+        if windows:
+            args["windows"] = windows
+    if name in ("search", "search_codebase") and isinstance(parsed.get("query"), str):
+        args["query"] = parsed["query"]
+    commands = parsed.get("commands")
+    if isinstance(commands, list):
+        args["commands"] = [str(c) for c in commands]
+    return args
+
+
+# --- the repeat guard ---------------------------------------------------------------------------
+#
+# A model that asks the same question twice has been told something it cannot use. Three rounds
+# against one file made 66 searches and 8 whole-file reads and wrote nothing, and the tell was in
+# the arguments the whole time: the identical `read_files` call returning the identical 20,028
+# bytes, three times over, and a search for a declaration the tool had already located at line 914.
+#
+# It is ADVISORY. It never refuses a call and never rewrites one — the model may have a reason, and
+# a guard that vetoes on suspicion would break the legitimate case below. All it does is say what
+# the harness can see and the model cannot: that this exact call has already been made, and what
+# came back.
+#
+# THE LEGITIMATE REPEAT, which is why this is not a simple counter.
+#
+# Running the test suite, fixing something, and running it again is the correct behaviour and the
+# calls are byte-identical. So a successful WRITE clears the counters: after the tree changes,
+# every previous answer is stale and asking again is right. What remains counted is repetition with
+# nothing changed in between, which is the only kind that cannot be productive.
+#
+# The key is the FULL argument string. Only the quoted preview is capped, because a key truncated
+# to a preview would collide two different long commands into one false repeat.
+REPEAT_THRESHOLDS = (3, 5, 8)
+REPEAT_PREVIEW = 300
+_repeats: dict[tuple[str, str], list[str]] = {}
+
+
+def repeat_note(name: str, parsed: dict, result: str) -> str:
+    """What to append to this result, if anything. Mutates the repeat chain."""
+    if name in ("write_file", "replace_in_file") and not result.startswith("error:"):
+        _repeats.clear()          # the tree moved; every earlier answer is now stale
+        return ""
+    if name == "submit_report":
+        return ""
+
+    key = (name, json.dumps(parsed, sort_keys=True, default=str))
+    seen = _repeats.setdefault(key, [])
+    seen.append(hashlib.sha256(result.encode("utf-8", "replace")).hexdigest())
+    count = len(seen)
+    if count not in REPEAT_THRESHOLDS:
+        return ""
+
+    preview = key[1]
+    if len(preview) > REPEAT_PREVIEW:
+        preview = preview[:REPEAT_PREVIEW] + "…"
+    same = len(set(seen)) == 1
+    note = [f"\n\n[harness] This is call {count} of `{name}` with exactly these arguments, "
+            f"and nothing has been written since the first one."]
+    if same:
+        note.append("Every one returned byte-for-byte the same thing, so a further attempt will "
+                    "return it again.")
+    note.append(f"Arguments: {preview}")
+    if count >= REPEAT_THRESHOLDS[-1]:
+        note.append("Stop repeating this. If you cannot get what you need from this tool, do the "
+                    "work a different way, or finish and record the blocker in your report — an "
+                    "honest blocker is a useful result and running out of turns is not.")
+    else:
+        note.append("If it did not answer your question the first time, a different question or a "
+                    "different tool will serve you better than the same one again.")
+    return " ".join(note)
+
+
+def dispatch(repo: pathlib.Path, name: str, parsed: dict, call_id: str, log) -> str:
+    """Every tool call goes through here, so every tool call is logged the same way.
+
+    Returns what the model is told. Emits two things when the harness is at fault: the usual
+    content_end so the trajectory stays readable, tagged with the fault class, AND a separate
+    `error` event whose message tools/journal already knows how to classify. Without the second
+    one a harness fault is invisible to every aggregate view and shows up only as a worse round.
+    """
+    started = time.monotonic()
+    fault = None
+    try:
+        result = run_tool(repo, name, parsed)
+    except ToolFault as bad:
+        fault = bad
+        result = f"error: {bad.detail}"
+
+    event = {
+        "type": "content_end", "contentType": "tool", "toolName": name,
+        "toolCallId": call_id,
+        "output": {"query": json.dumps(parsed)[:400], "result": result,
+                   "success": fault is None and not result.startswith("error:")},
+        "durationMs": int((time.monotonic() - started) * 1000),
+        # `query` is capped at 400 characters so the log stays readable, and that cap silently
+        # destroyed a measurement: 15 of 28 run_commands arguments were truncated, so
+        # tools/turn-economy reported "0 repeated commands" over a denominator of 13. Absence of
+        # data, printed as a finding. This field carries the parts worth analysing -- paths,
+        # commands, the search question -- and never file contents, which is what made `query`
+        # long in the first place.
+        "args": analysable_args(name, parsed),
+    }
+    if fault is not None:
+        event["fault"] = fault.kind
+    emit(log, "agent_event", event)
+
+    if fault is not None:
+        # Worded so classify_error in tools/journal maps it to its own bucket rather than keeping
+        # it verbatim. "tool-<kind> fault" is the phrase that file matches on.
+        emit(log, "agent_event", {"type": "error", "error": {
+            "message": f"tool-{fault.kind} fault in {name}: {fault.detail}"}})
+
+    # Appended AFTER the event is emitted, so provider.log records what the tool actually returned
+    # and every analysis tool built on it keeps measuring the tool rather than the commentary.
+    # Only the model sees the note.
+    if fault is None:
+        return result + repeat_note(name, parsed, result)
+    return result
+
+
+class ReadHistory:
+    """Which past tool messages still hold file contents that are current.
+
+    The loop re-sends the whole conversation every turn, and measured over six `wide` rounds tool
+    results are 76% of the text it carries — of which 59% of read results had been superseded by a
+    later write to the same file. So the model pays for depth, in the one currency that causes its
+    dominant failure, to be re-shown the OLD contents of files it has since rewritten. The parse
+    fault runs at 0.00% below 8k and 4.0-4.5% between 8k and 32k; nothing else available moves
+    depth this much.
+
+    A read message is dropped only when EVERY path it covers has been superseded. `read_files`
+    takes a list, and replacing a message because one of its four files was rewritten would throw
+    away three that are still current.
+    """
+
+    def __init__(self) -> None:
+        self.pending: dict[int, set[str]] = {}   # message index -> paths not yet superseded
+        self.by_path: dict[str, set[int]] = {}   # path -> message indices mentioning it
+        self.covered: dict[int, list[str]] = {}  # message index -> every path it read, for the note
+
+    def record(self, index: int, paths: list[str]) -> None:
+        live = {p for p in paths if p}
+        if not live:
+            return
+        self.pending[index] = live
+        self.covered[index] = sorted(live)
+        for path in live:
+            self.by_path.setdefault(path, set()).add(index)
+
+    def supersede(self, path: str) -> list[int]:
+        """Note a successful write to `path`. Returns message indices that are now entirely stale."""
+        done = []
+        for index in sorted(self.by_path.pop(path, set())):
+            remaining = self.pending.get(index)
+            if remaining is None:
+                continue
+            remaining.discard(path)
+            if not remaining:
+                self.pending.pop(index, None)
+                done.append(index)
+        return done
+
+    def paths_of(self, index: int) -> list[str]:
+        return self.covered.get(index, [])
+
+
+def estimate_tokens(messages: list[dict], tools: list[dict]) -> int:
+    """Rough, and deliberately so — 4 characters per token, counted generously."""
+    return (sum(len(json.dumps(m)) for m in messages) + len(json.dumps(tools))) // 4
+
+
+def served_context(host: str, port: int) -> int:
+    try:
+        with urllib.request.urlopen(f"http://{host}:{port}/props", timeout=10) as response:
+            return int(json.loads(response.read())["default_generation_settings"]["n_ctx"])
+    except Exception:  # noqa: BLE001 — not knowing is survivable; guessing is not
+        return 0
+
+
+
+# ------------------------------------------------------------------------------------------------
+# harmony, parsed here instead of by the server
+
+
+# Messages are split on their TERMINATORS, not on `<|start|>`. The model does not always emit
+# `<|start|>assistant` between an analysis message and the tool call that follows it, and splitting
+# on it merged the two: the tool call ended up inside the analysis body and was lost entirely. That
+# cost a live round its report — on the change built to stop losing reports — and the harness saw
+# only "submit_report arguments did not parse as JSON".
+HARMONY_SPLIT = re.compile(r"<\|end\|>|<\|call\|>|<\|return\|>")
+# `to=functions.NAME` is the canonical recipient. The garbled form drops `to=` and puts the name
+# straight after a channel token, which is 75 of the 99 discarded completions measured overnight.
+RECIPIENT = re.compile(r"(?:to=)?functions\.([A-Za-z_][A-Za-z0-9_]*)")
+CHANNEL_NAME = re.compile(r"<\|channel\|>\s*([A-Za-z]+)")
+
+
+def parse_harmony(text: str, notes: "list[str] | None" = None) -> dict:
+    """Read gpt-oss's harmony output leniently, and return it in OpenAI message shape.
+
+    llama.cpp discards a completion whose header it cannot map, and answers HTTP 500 with the text
+    gone. Measured over one night: 99 of 3,131 completions, 3.16%, of which 75 were a header the
+    model garbled by one token and 18 were a `final` message tagged `<|constrain|>json`. Both are
+    unambiguous to a reader:
+
+        <|channel|>functions.write_file<|channel|>commentary json<|message|>{"path": ...}
+        <|channel|>final <|constrain|>json<|message|>{"status": "complete", ...}
+
+    The first is a call to write_file. The second is a final message carrying JSON. Nothing about
+    either is genuinely ambiguous — the grammar simply does not admit them, and the round dies for
+    it. This parser admits them.
+
+    Deliberately tolerant in exactly three ways, each from an observed failure:
+      * the recipient is found anywhere in the header, with or without `to=`
+      * `<|constrain|>` and its argument are ignored wherever they appear
+      * a repeated `<|channel|>` does not invalidate the header
+
+    Deliberately strict about the one thing that matters: a segment with no `<|message|>` has no
+    body, and is dropped rather than guessed at. Reconstructing a truncated tool call is how a
+    partial `newString` replaces a file with a valid-looking partial copy, which this project
+    declined to do once already.
+    """
+    calls, reasoning, content = [], [], []
+    for chunk in HARMONY_SPLIT.split(text):
+        if "<|message|>" not in chunk:
+            if notes is not None and chunk.strip():
+                # Dropped on purpose -- see the docstring. Recorded because dropping a segment is
+                # the one place this parser can lose a tool call, and it did so silently.
+                notes.append("segment-dropped-no-message")
+            continue
+        header, _, body = chunk.partition("<|message|>")
+
+        recipient = RECIPIENT.search(header)
+        channels = CHANNEL_NAME.findall(header)
+        channel = next((c for c in channels if c in ("analysis", "commentary", "final")), "")
+
+        if notes is not None:
+            # Each of the three documented tolerances, named only when it actually fired. A run
+            # where none fire is the common case and must stay silent, or the signal is worthless.
+            if recipient and "to=" not in recipient.group(0):
+                notes.append("recipient-without-to")
+            if "<|constrain|>" in header:
+                notes.append("constrain-ignored")
+            if len(channels) > 1:
+                notes.append("repeated-channel")
+            if not recipient and not channel:
+                notes.append("unreadable-channel-taken-as-final")
+
+        if recipient:
+            calls.append({"id": f"call-{len(calls) + 1}", "type": "function",
+                          "function": {"name": recipient.group(1), "arguments": body.strip()}})
+        elif channel == "analysis":
+            reasoning.append(body)
+        else:
+            # `final`, and anything whose channel could not be read. A body that reached here is
+            # the model's answer; refusing it because the header was unreadable is the behaviour
+            # being replaced.
+            content.append(body)
+
+    message = {"role": "assistant", "content": "".join(content).strip()}
+    if calls:
+        message["tool_calls"] = calls
+    if reasoning:
+        message["reasoning_content"] = "".join(reasoning).strip()
+    return message
+
+
+def call_model_raw(host: str, port: int, messages: list[dict], tools: list[dict],
+                   temperature: float, timeout: int, grammar: str | None = None) -> dict:
+    """Generate through /completions, with the server's own template but not its parser.
+
+    /apply-template renders exactly the prompt /v1/chat/completions would build, so the prompt is
+    not a reimplementation and cannot drift from the server's idea of it. Only the parsing is ours.
+    """
+    if HARMONY_RENDER:
+        # OpenAI's own renderer instead of llama.cpp's template. See tools/harmony_render.py: the
+        # template loses every nested tool argument to `any[]` and JSON-quotes tool results, so the
+        # model has never seen either its tools' field names or a newline in a file it was reading.
+        import harmony_render  # noqa: PLC0415
+
+        prompt = harmony_render.render_prompt(messages, tools, RESPONSE_SECTION,
+                                              REASONING_EFFORT)
+    else:
+        prompt = json.loads(http_post(host, port, "/apply-template",
+                                      {"messages": messages, "tools": tools}, timeout))["prompt"]
+    body = json.loads(http_post(host, port, "/completions",
+                                {"prompt": prompt, "n_predict": -1,
+                                 "temperature": temperature,
+                                 **({"grammar": grammar} if grammar else {})}, timeout))
+    usage = {"prompt_tokens": body.get("tokens_evaluated") or 0,
+             "completion_tokens": body.get("tokens_predicted") or 0}
+    raw = body.get("content") or ""
+    harmony_notes: list[str] = []
+    message = parse_harmony(raw, harmony_notes)
+    # Keep the raw completion whenever the parse produced a tool call whose arguments are not
+    # JSON. Owning the parser means owning its failures, and the first round of them was not
+    # diagnosable at all: the loop reported "submit_report arguments did not parse as JSON" and
+    # the text that caused it was already gone. A parser that cannot be debugged from its own log
+    # is worse than the one it replaced.
+    for call in message.get("tool_calls") or []:
+        try:
+            json.loads(call["function"]["arguments"])
+        except (ValueError, TypeError):
+            message["_raw_harmony"] = raw[-2000:]
+            break
+    # Which tolerances this completion needed. Carried on the BODY rather than the message,
+    # because the message is appended to the conversation and sent back to the server.
+    return {"choices": [{"message": message, "finish_reason": "stop"}], "usage": usage,
+            "_harmony_notes": harmony_notes}
+
+
+def http_post(host: str, port: int, path: str, payload: dict, timeout: int) -> bytes:
+    request = urllib.request.Request(f"http://{host}:{port}{path}",
+                                     data=json.dumps(payload).encode(),
+                                     headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        return response.read()
+
+
+RAW_HARMONY = False
+# Render the prompt with OpenAI's harmony library rather than llama.cpp's template. Implies the
+# raw path, because a prompt we build ourselves can only be sent to /completions.
+HARMONY_RENDER = False
+# Carry the model's own chain of thought forward between tool calls, which docs/format.md asks for
+# in as many words: the worked example passes "not just the function output back into the model for
+# further sampling but ALSO the previous chain-of-thought ... to provide the model with the
+# necessary information to continue its chain-of-thought". This harness has always dropped it, so
+# every turn re-derived its reasoning from nothing. It is a separate arm from the renderer because
+# it is a separate claim, and because it is not free: analysis is the bulk of what gpt-oss
+# generates, and carrying it grows the context it is trying to help.
+CARRY_REASONING = False
+# The report schema, declared in the DEVELOPER message the way docs/format.md defines structured
+# output, rather than as a tool's parameters. None when the arm is off. Set in main(), because the
+# schema is not known until the plan is loaded.
+RESPONSE_SECTION: dict | None = None
+# Constrain the REPORT TURN on the raw path with a grammar derived from the schema and wrapped in
+# the harmony final-message envelope. This is the half docs/format.md says the declaration alone
+# does not provide: "you still need to construct your own grammar and enforce the schema during
+# sampling". response_format cannot do it here -- it constrains the whole completion, which on this
+# path starts with a channel marker rather than a brace.
+HARMONY_GRAMMAR = False
+# `Reasoning: low|medium|high` in the harmony system message. None leaves the encoding's default,
+# which is `medium` -- the same line llama.cpp's template emits, so an arm that does not set this
+# differs from the control in one thing rather than two.
+#
+# Note what this project has and has not measured. `low` against `off` was 15 runs each with every
+# difference inside chance (p >= 0.70); `low` against MEDIUM has never been run here, and medium is
+# what every result to date was produced under.
+REASONING_EFFORT: str | None = None
+
+
+def call_model(host: str, port: int, model: str, messages: list[dict], tools: list[dict],
+               temperature: float, timeout: int, response_format: dict | None = None,
+               grammar: str | None = None) -> dict:
+    # The raw path takes llama.cpp's chat parser off the critical path: same prompt, our parsing.
+    if RAW_HARMONY:
+        if response_format is not None:
+            # Refused, not silently dropped. /completions accepts `json_schema`, but the grammar
+            # would constrain the WHOLE completion -- and on the raw path the completion begins
+            # with harmony channel tokens, not with `{`. The model would be forced to open a brace
+            # where it must open `<|channel|>`, and parse_harmony would then find no message at
+            # all. Constraining only the final channel needs a GBNF that admits the harmony prefix,
+            # which is a real piece of work and not this arm.
+            raise SystemExit(
+                "nativejson and nativeraw cannot be combined: a json_schema grammar constrains "
+                "the whole completion, and the raw path's completion starts with harmony channel "
+                "tokens. Run them as separate arms.")
+        return call_model_raw(host, port, messages, tools, temperature, timeout, grammar)
+    payload = {"model": model, "messages": messages, "stream": False,
+               "temperature": temperature}
+    if tools:
+        payload["tools"] = tools
+    if response_format is not None:
+        payload["response_format"] = response_format
+    request = urllib.request.Request(f"http://{host}:{port}/v1/chat/completions",
+                                     data=json.dumps(payload).encode(),
+                                     headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        return json.loads(response.read().decode("utf-8", "replace"))
+
+
+def _balanced_objects(text: str, nesting: int = 0):
+    """Every balanced {...} in `text` that parses to an object, as (object, nesting).
+
+    Also descends into string VALUES that themselves contain JSON. That is not defensive
+    generality — it is the observed case. See extract_json_object.
+
+    `nesting` is 0 for an object found in the text itself and 1+ for one dug out of a string
+    value. It is carried so the caller can say which happened, because those are very different
+    events: 0 is the model answering, and 1 is the harness reconstructing an answer from inside a
+    mangled tool call. Both used to be recorded as "reported".
+
+    Named `nesting`, not `depth`: `depth` is already this function's brace counter, and calling
+    the parameter that made every object report 0 because the counter is back to zero by the time
+    the yield runs. The selftest's nested case caught it immediately, which is the only reason it
+    is not still there.
+    """
+    candidates = []
+    depth = 0
+    start = -1
+    in_string = False
+    escaped = False
+    for index, char in enumerate(text):
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+            continue
+        if char == '"':
+            in_string = True
+        elif char == "{":
+            if depth == 0:
+                start = index
+            depth += 1
+        elif char == "}":
+            if depth:
+                depth -= 1
+                if depth == 0 and start >= 0:
+                    candidates.append(text[start:index + 1])
+
+    for candidate in candidates:
+        try:
+            parsed = json.loads(candidate)
+        except ValueError:
+            continue
+        if not isinstance(parsed, dict):
+            continue
+        yield parsed, nesting
+        for value in parsed.values():
+            if isinstance(value, str) and "{" in value:
+                yield from _balanced_objects(value, nesting + 1)
+
+
+def extract_json_object(text: str, wanted: "frozenset[str] | set[str] | tuple" = (),
+                        notes: "list[str] | None" = None):
+    """Find the REPORT inside whatever the model actually said.
+
+    `wanted` is the set of keys the report schema declares. Without it this returns the last
+    balanced object, which is what it used to do and what is right for a plain answer. With it,
+    the candidate carrying the most schema keys wins — and that is the difference between a
+    recorded report and `patch-ok-no-report`.
+
+    The case that forced it, from a live round at 16.3k depth. Asked for the report with NO tools
+    registered, the model tried to call one anyway and, with no schema for llama.cpp to parse the
+    call against, the harmony header arrived as plain text:
+
+        <|channel|>commentary to=functions.write_file<|channel|>json<|message|>
+        {"path":"final_report.json","content":"{\\n \\"status\\": \\"complete\\", ...}"}
+
+    The report was complete, correct, and one level down inside `content`. Taking the last
+    balanced object took the tool call's ARGUMENTS instead, so the harness stored
+    {"path": ..., "content": ...}, found no `status`, and recorded the round as having no report
+    although 11 of 11 criteria had passed.
+
+    So: descend into string values, and score candidates by schema keys rather than by position.
+    """
+    wanted = set(wanted)
+    best = None
+    best_score = -1
+    best_depth = 0
+    seen = 0
+    ties = 0
+    for candidate, nesting in _balanced_objects(text):
+        seen += 1
+        score = len(wanted & set(candidate))
+        # >= rather than > so that, on a tie, the LAST match wins: a model that reasons and then
+        # answers puts the answer at the end.
+        if score == best_score:
+            ties += 1
+        if score >= best_score:
+            best, best_score, best_depth = candidate, score, nesting
+    if notes is not None:
+        # What this cost. A report that arrived clean and one dug out of a mangled tool call used
+        # to produce identical logs, so the harness could not tell how often it was rescuing a
+        # round -- and a rescue rate is exactly the number you need before deciding whether to
+        # stop repairing and start preventing. See docs/answerability.md: the same objection as a
+        # gate that answers a question it could not ask.
+        notes.append(f"candidates={seen}")
+        if best is None:
+            notes.append("no-object")
+        else:
+            notes.append(f"score={best_score}/{len(wanted)}")
+            if best_depth:
+                notes.append(f"NESTED-depth-{best_depth}")
+            if ties:
+                notes.append(f"ties={ties}")
+            if wanted and best_score < len(wanted):
+                notes.append("PARTIAL-schema-match")
+    return best
+
+
+def call_model_retrying(host: str, port: int, model: str, messages: list[dict], tools: list[dict],
+                        temperature: float, timeout: int, log, where: str,
+                        response_format: dict | None = None,
+                        grammar: str | None = None) -> dict:
+    """Re-ask a completion that llama.cpp refused to parse, instead of losing the round to it.
+
+    The fault is in the serving stack, not in the conversation. The model generated output,
+    llama.cpp's harmony parser could not map it to the grammar, and the server answered 500. The
+    messages are unchanged and still valid, so re-asking costs one completion — where breaking
+    costs every turn the loop had left.
+
+    Measured across the 71 archived runs that existed before this was written:
+
+      * a peg fault ended the provider call in 13 of 13 segments, under this loop AND under Cline.
+        Neither retried. Zero tool calls followed the fault in any of them.
+      * 22 of 29 runs that hit one ended `patch-ok-no-report`, against 1 of 42 that did not
+        (Fisher p = 2.5e-11).
+
+    So this is the mechanism behind the missing reports, and it was previously recorded as the
+    model declining to report. It does not decline. It is cut off.
+
+    A retry helps because production runs at temperature 0.8, where re-asking draws a genuinely
+    different sample. It will NOT rescue the deterministic repro in docs/local-models.md, which
+    reproduces the same malformed harmony under greedy decoding — that one is for upstream.
+
+    Only a 500 naming the peg parser is retried. Every other HTTPError is raised: a 400 means the
+    request is wrong and would be wrong again, and retrying an overflow would burn the budget on a
+    request that cannot fit.
+    """
+    for attempt in range(1, PEG_RETRIES + 2):
+        try:
+            return call_model(host, port, model, messages, tools, temperature, timeout,
+                              response_format, grammar)
+        except urllib.error.HTTPError as error:
+            detail = error.read().decode("utf-8", "replace")[:300]
+            # Logged on every occurrence, recovered or not, so tools/peg-audit and the journal
+            # still see the fault rate. The retry event below is what distinguishes a fault that
+            # cost the round from one that cost a completion.
+            emit(log, "agent_event", {"type": "error",
+                                      "error": {"message": f"HTTP {error.code}: {detail}"}})
+            if error.code != 500 or PEG_MARKER not in detail or attempt > PEG_RETRIES:
+                raise
+            emit(log, "agent_event", {"type": "peg_retry", "where": where,
+                                      "attempt": attempt, "of": PEG_RETRIES})
+    raise AssertionError("unreachable: the loop either returns or raises")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--repo", type=pathlib.Path, required=True)
+    parser.add_argument("--schema", type=pathlib.Path, required=True)
+    parser.add_argument("--result", type=pathlib.Path, required=True)
+    parser.add_argument("--log", type=pathlib.Path, required=True)
+    parser.add_argument("--system", default="")
+    parser.add_argument("--prompt", default="")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8071)
+    parser.add_argument("--model", default="gpt-oss-20b")
+    parser.add_argument("--temp", type=float, default=0.8)
+    parser.add_argument("--max-turns", type=int, default=40)
+    # Colon-separated, exported by bin/handoff from tools/plan-files. Empty means "unknown", and
+    # unknown must not become "forbidden" — a provider run outside the driver would refuse every
+    # write and look like a total failure.
+    # Design variants, so the loop's own choices can be measured instead of assumed. Each is one
+    # flag here and a three-line provider overlay, which is the practical benefit of owning the
+    # loop: round 15's whole-file question waited months for a benchmark arm and is now a flag.
+    parser.add_argument("--no-replace", action="store_true",
+                        help="drop replace_in_file, forcing whole-file writes (round 15)")
+    parser.add_argument("--no-report-tool", action="store_true",
+                        help="no submit_report tool; the report comes from the no-tools final turn")
+    parser.add_argument("--natural-final", action="store_true",
+                        help="finish on a nonempty no-tool assistant response; do not request a report")
+    parser.add_argument("--reasoning-effort", choices=("low", "medium", "high"),
+                        help="set `Reasoning:` in the harmony system message (harmony render only)")
+    parser.add_argument("--harmony-grammar", action="store_true",
+                        help="constrain the raw-path report turn with a schema-derived GBNF, "
+                             "wrapped in the harmony final-message envelope")
+    parser.add_argument("--response-format-section", action="store_true",
+                        help="declare the report schema in the developer message, as "
+                             "docs/format.md's structured-output section defines it")
+    parser.add_argument("--carry-reasoning", action="store_true",
+                        help="keep the analysis channel in context between tool calls, as "
+                             "docs/format.md's worked example does")
+    parser.add_argument("--harmony-render", action="store_true",
+                        help="build the prompt with openai-harmony, not llama.cpp's template")
+    parser.add_argument("--raw-harmony", action="store_true",
+                        help="generate via /completions and parse harmony here, not in the server")
+    parser.add_argument("--prune-superseded", action="store_true",
+                        help="replace read results the model has since overwritten (see ReadHistory)")
+    parser.add_argument("--report-tool-max-depth", type=int, default=0,
+                        help="stop offering submit_report once the conversation exceeds N tokens")
+    parser.add_argument("--max-syntax-warnings", type=int, default=0,
+                        help="stop the loop after N writes that do not parse, and ask for the report")
+    parser.add_argument("--writable", default="")
+    parser.add_argument("--readonly", default="")
+    parser.add_argument("--timeout", type=int, default=600)
+    args = parser.parse_args()
+
+    if args.carry_reasoning:
+        globals()["CARRY_REASONING"] = True
+    if args.harmony_render:
+        # Implies --raw-harmony: a prompt rendered here can only be sent to /completions, and
+        # /v1/chat/completions would rebuild it with the template this arm exists to replace.
+        globals()["HARMONY_RENDER"] = True
+        globals()["RAW_HARMONY"] = True
+    if args.raw_harmony:
+        globals()["RAW_HARMONY"] = True
+    if args.no_replace:
+        DISABLED.add("replace_in_file")
+    if args.no_report_tool:
+        DISABLED.add("submit_report")
+    WRITABLE.update(p for p in args.writable.split(":") if p)
+    READONLY.update(p for p in args.readonly.split(":") if p)
+    (args.repo / SCRATCH).mkdir(parents=True, exist_ok=True)
+
+    schema = json.loads(args.schema.read_text())
+
+    if args.reasoning_effort:
+        globals()["REASONING_EFFORT"] = args.reasoning_effort
+        globals()["HARMONY_RENDER"] = True
+        globals()["RAW_HARMONY"] = True
+    if args.harmony_grammar:
+        globals()["HARMONY_GRAMMAR"] = True
+        globals()["HARMONY_RENDER"] = True
+        globals()["RAW_HARMONY"] = True
+    if args.response_format_section:
+        globals()["RESPONSE_SECTION"] = {
+            "name": "completion_report",
+            "schema": schema,
+            "description": ("The completion report. When the work is finished, emit it as your "
+                            "final message: a single JSON object matching this schema, and "
+                            "nothing else.")}
+    # The keys that identify a report, used to tell it apart from any other JSON object in the
+    # model's final message — a tool call's arguments, most importantly. See extract_json_object.
+    report_keys = set(schema.get("properties") or {}) | set(schema.get("required") or [])
+    messages = [{"role": "system", "content": args.system},
+                {"role": "user", "content": args.prompt}]
+    totals = {"in": 0, "out": 0}
+    report = None
+    natural_final = ""
+    finish = "completed"
+    history = ReadHistory()
+    pruned = 0
+    warnings = 0
+    depth = 0
+
+    with args.log.open("a") as log:
+        window = served_context(args.host, args.port)
+        for turn in range(1, args.max_turns + 1):
+            emit(log, "agent_event", {"type": "iteration_start", "iteration": turn})
+
+            # Stop before overflowing rather than discovering it in a server error.
+            #
+            # This was claimed in the module docstring and not implemented, which is its own small
+            # lesson. Leaving room for the report turn matters more than leaving room for one more
+            # tool call: a round that stops with a report is usable, and one that dies of overflow
+            # is not.
+            # The report tool costs 606 tokens in every request and, on `wide`, was used once in
+            # twelve rounds — roughly 24k prompt tokens per round for a tool the model does not
+            # reach for at that depth. It IS used shallow: 4 of 8 semantic rounds at ~8k. So offer
+            # it while the conversation is short and drop it once it is not, rather than choosing
+            # one of the two globally. --report-tool-max-depth 0 keeps the old behaviour.
+            offer_report = not (args.report_tool_max_depth
+                                and depth > args.report_tool_max_depth)
+            if window:
+                need = estimate_tokens(messages, tool_schemas(offer_report, schema))
+                if need > window - RESERVE_FOR_REPORT:
+                    emit(log, "agent_event", {"type": "error", "error": {"message": (
+                        f"context-budget: conversation is ~{need} tokens against a {window} window; "
+                        f"stopping with {RESERVE_FOR_REPORT} reserved for the report")}})
+                    finish = "context-budget"
+                    break
+            try:
+                body = call_model_retrying(args.host, args.port, args.model, messages,
+                                           tool_schemas(offer_report, schema), args.temp,
+                                           args.timeout,
+                                           log, f"turn-{turn}")
+            except urllib.error.HTTPError:
+                # call_model_retrying has already logged the body and exhausted any retry the
+                # fault was eligible for.
+                finish = "error"
+                break
+            except Exception as error:  # noqa: BLE001
+                emit(log, "agent_event", {"type": "error",
+                                          "error": {"message": f"{type(error).__name__}: {error}"}})
+                finish = "error"
+                break
+
+            usage = body.get("usage") or {}
+            depth = usage.get("prompt_tokens") or depth
+            totals["in"] += usage.get("prompt_tokens") or 0
+            totals["out"] += usage.get("completion_tokens") or 0
+            emit(log, "agent_event", {"type": "usage",
+                                      "inputTokens": usage.get("prompt_tokens"),
+                                      "outputTokens": usage.get("completion_tokens"),
+                                      "totalInputTokens": totals["in"],
+                                      "totalOutputTokens": totals["out"]})
+
+            choice = (body.get("choices") or [{}])[0]
+            if choice.get("finish_reason") == "length":
+                emit(log, "agent_event", {"type": "error", "error": {"message": (
+                    "response-cutoff: finish_reason=length; refusing to process an incomplete "
+                    "response or execute any tool call")}})
+                finish = "response-cutoff"
+                break
+            message = choice.get("message") or {}
+            reasoning = message.get("reasoning_content")
+            if reasoning:
+                emit(log, "agent_event", {"type": "content_end", "contentType": "reasoning",
+                                          "reasoning": reasoning})
+            if body.get("_harmony_notes"):
+                # Only when a tolerance actually fired. A silent completion is the common case and
+                # emitting it every turn would bury the ones that mattered.
+                emit(log, "agent_event", {"type": "harmony_tolerance",
+                                          "notes": body["_harmony_notes"]})
+            if message.get("_raw_harmony"):
+                emit(log, "agent_event", {"type": "error", "error": {"message": (
+                    "raw-harmony: a tool call parsed with non-JSON arguments; tail of the "
+                    f"completion: {message['_raw_harmony'][-600:]!r}")}})
+            text = (message.get("content") or "").strip()
+            calls = message.get("tool_calls") or []
+
+            if text:
+                emit(log, "agent_event", {"type": "content_end", "contentType": "text",
+                                          "text": text})
+
+            if not calls:
+                messages.append({"role": "assistant", "content": text or ""})
+                if args.natural_final:
+                    if text and choice.get("finish_reason") == "stop":
+                        natural_final = text
+                        finish = "completed"
+                    else:
+                        finish = "response-cutoff" if choice.get("finish_reason") == "length" else "empty-final"
+                break
+
+            # The arguments go back to the server on every later render, and /apply-template
+            # VALIDATES them: one malformed argument returns HTTP 500 and poisons every subsequent
+            # request in the round, not just the turn that produced it. Observed on the raw path,
+            # where a tool call whose body was not valid JSON killed an attempt that had already
+            # met every criterion. What the tool actually ran is unaffected — `parsed` below is
+            # taken from the raw text; this only sanitises the copy kept for context.
+            history_calls = []
+            for call in calls:
+                function = dict(call.get("function") or {})
+                raw_args = function.get("arguments")
+                try:
+                    json.loads(raw_args if isinstance(raw_args, str) else json.dumps(raw_args))
+                except (ValueError, TypeError):
+                    function["arguments"] = "{}"
+                history_calls.append({**call, "function": function})
+            turn = {"role": "assistant", "content": text or "", "tool_calls": history_calls}
+            if CARRY_REASONING and reasoning:
+                # The analysis channel, carried forward so the next turn continues a thought
+                # rather than starting one. Kept on the message rather than appended as prose,
+                # so the renderer can put it on the channel it belongs to and a renderer that
+                # cannot will simply ignore it.
+                turn["reasoning_content"] = reasoning
+            messages.append(turn)
+            done = False
+            for call in calls:
+                function = call.get("function") or {}
+                name = function.get("name") or "?"
+                raw = function.get("arguments")
+                try:
+                    parsed = json.loads(raw) if isinstance(raw, str) else (raw or {})
+                except ValueError:
+                    parsed = {}
+                    emit(log, "agent_event", {"type": "error", "error": {
+                        "message": f"{name} arguments did not parse as JSON"}})
+
+                if name == "submit_report":
+                    report = parsed
+                    emit(log, "agent_event", {"type": "content_end", "contentType": "tool",
+                                              "toolName": name, "toolCallId": call.get("id"),
+                                              "output": {"query": name, "result": "report received",
+                                                         "success": True}})
+                    done = True
+                    break
+
+                result = dispatch(args.repo, name, parsed, call.get("id"), log)
+                messages.append({"role": "tool", "tool_call_id": call.get("id"),
+                                 "name": name, "content": result})
+
+                if args.prune_superseded:
+                    where = analysable_args(name, parsed)
+                    touched = ([where["path"]] if isinstance(where.get("path"), str) else []) \
+                        + [p for p in (where.get("paths") or []) if isinstance(p, str)]
+                    if name in ("read_files", "read_file"):
+                        history.record(len(messages) - 1, touched)
+                    elif name in ("write_file", "replace_in_file") \
+                            and not result.startswith("error:"):
+                        for path in touched:
+                            for index in history.supersede(path):
+                                covered = history.paths_of(index)
+                                messages[index]["content"] = SUPERSEDED.format(
+                                    paths=", ".join(covered), this=path, turn=turn)
+                                pruned += 1
+                                emit(log, "agent_event", {
+                                    "type": "prune", "turn": turn, "message": index,
+                                    "paths": covered, "superseded_by": path})
+
+                if result.count("WARNING: the file does not parse"):
+                    warnings += 1
+                    # A round that writes unparseable files repeatedly is already lost: measured
+                    # over 36 rounds, one or two such writes ended 14/14 accepted and three or
+                    # more ended 1 accepted against 2 failed. Stopping here spends the remaining
+                    # budget on a report instead of on more of the same.
+                    if args.max_syntax_warnings and warnings >= args.max_syntax_warnings:
+                        emit(log, "agent_event", {"type": "error", "error": {"message": (
+                            f"syntax-budget: {warnings} unparseable writes; stopping the loop "
+                            "and asking for the report")}})
+                        finish = "syntax-budget"
+                        done = True
+                        break
+            if done:
+                break
+        else:
+            finish = "turn-limit"
+
+        if args.natural_final:
+            if pruned or warnings:
+                emit(log, "agent_event", {"type": "loop_stats", "pruned": pruned,
+                                          "syntaxWarnings": warnings, "finalDepth": depth})
+            emit(log, "run_result", {"finishReason": finish,
+                                     "usage": {"inputTokens": totals["in"],
+                                               "outputTokens": totals["out"]},
+                                     "text": natural_final})
+            args.result.write_text(natural_final)
+            return 0
+
+        # The report turn, asked with NO TOOLS IN SCOPE.
+        #
+        # This is the whole reason the loop is worth owning. Measured on the shallow fixture:
+        # 44% reporting with tools registered, 100% with none. The model diverts because it is
+        # asked to attest to work it could still go and check; removing the option removes the
+        # temptation without forbidding anything, which is what made tool_choice:"none" produce
+        # silence instead of reports.
+        # The 100% was measured on a SHALLOW fixture, and it does not survive depth. Audited over
+        # the first native rounds: below ~9k the model reports through the tool and this turn is
+        # never reached, but on `wide` at 14–25k the tool goes unused, this turn is reached every
+        # time, and it failed in three of four — one empty response, one truncated mid-reasoning,
+        # one 62 characters of prose. So it is asked up to REPORT_ATTEMPTS times, and every attempt
+        # is logged with what came back and why it was rejected.
+        #
+        # Nothing here reduces the reasoning effort, which is the obvious lever and a disproved
+        # one: docs/local-models.md records missing finals at 33% on `low` against 40% on `off`.
+        for attempt in range(1, REPORT_ATTEMPTS + 1):
+            if report is not None:
+                break
+            emit(log, "agent_event", {"type": "iteration_start",
+                                      "iteration": "report" if attempt == 1 else
+                                      f"report-{attempt}"})
+            ask = ("The work is finished. Reply with ONLY a JSON object matching this schema, "
+                   "as your final message. No prose, no code fence.\n\n"
+                   + render_schema_for_prompt(schema))
+            if attempt > 1:
+                # Say what was wrong with the last answer. An empty response and a page of
+                # reasoning are different failures and the same instruction does not fix both.
+                ask += ("\n\nYour previous reply did not contain a JSON object. Do not explain, "
+                        "do not reason, do not restate the work. Emit the object and nothing "
+                        "else, beginning with { and ending with }.")
+            try:
+                # An ARM. The report turn is the only place a grammar can be applied safely: it
+                # carries no tools, so constraining the whole completion to the report's shape
+                # cannot collide with a tool call the model wanted to make.
+                #
+                # It cannot fix everything this turn does wrong. Of the four recorded failures at
+                # depth -- 62 characters of prose, a tool call emitted as text with the report
+                # nested in its arguments, reasoning truncated mid-sentence, and an empty response
+                # -- a grammar precludes the first two and is powerless against the last two,
+                # which are budget and transport. Half, by count, and the honest expectation.
+                #
+                # There is also a reason it might make things WORSE, which is why it is an arm and
+                # not a default: 18 of the 99 completions llama.cpp discarded overnight were a
+                # `final` message tagged `<|constrain|>json`, which is what harmony emits when it
+                # has been told to produce JSON. Asking for constrained JSON may raise the rate of
+                # the very fault that eats reports.
+                enforced = None
+                if os.environ.get("NATIVE_RESPONSE_FORMAT"):
+                    enforced = {"type": "json_schema",
+                                "json_schema": {"name": "report", "schema": schema,
+                                                "strict": True}}
+                # The grammar half of docs/format.md's structured output, on the path where a
+                # response_format cannot reach: the envelope is part of the constraint, so the
+                # model must emit `<|channel|>final<|message|>{...}<|return|>` and the object
+                # inside it must satisfy the schema. Measured: 118 tokens, status inside the enum,
+                # every required key, no extra keys -- where the same turn unconstrained answered
+                # "completed", which the enum does not admit.
+                report_grammar = None
+                if HARMONY_GRAMMAR:
+                    import schema_grammar  # noqa: PLC0415
+
+                    report_grammar = schema_grammar.harmony_report_grammar(schema)
+                body = call_model_retrying(args.host, args.port, args.model,
+                                           messages + [{"role": "user", "content": ask}],
+                                           [], args.temp, args.timeout, log,
+                                           f"report-{attempt}", enforced, report_grammar)
+                choice = (body.get("choices") or [{}])[0]
+                final = (choice.get("message") or {}).get("content") or ""
+                usage = body.get("usage") or {}
+                emit(log, "agent_event", {"type": "content_end", "contentType": "text",
+                                          "text": final})
+                # Without this the report turn is a black box, which is exactly how "100%" went
+                # unchallenged: a truncated answer and a refusal look identical from outside.
+                emit(log, "agent_event", {
+                    "type": "report_turn", "attempt": attempt,
+                    "finishReason": choice.get("finish_reason"),
+                    "chars": len(final),
+                    # WHERE the tokens went, which this event did not say and which is the whole
+                    # question when a report turn comes back empty. 14 of the archive's 40 lost
+                    # reports are a turn that generated 858, 1091, 1435, 2401 tokens against ZERO
+                    # characters of content -- and until now the log recorded only the zero, so
+                    # every diagnosis of it was inference. A turn with 1435 output tokens and 1400
+                    # reasoning characters is a model that thought and never answered; one with
+                    # 1435 output tokens and no reasoning either is something else entirely, and
+                    # the two were indistinguishable.
+                    "reasoningChars": len((choice.get("message") or {}).get(
+                        "reasoning_content") or ""),
+                    "inputTokens": usage.get("prompt_tokens"),
+                    "outputTokens": usage.get("completion_tokens")})
+                totals["in"] += usage.get("prompt_tokens") or 0
+                totals["out"] += usage.get("completion_tokens") or 0
+                provenance: list[str] = []
+                report = extract_json_object(final, report_keys, provenance)
+                # How hard the extractor had to work is a result, not a debug detail. A round
+                # rescued from depth 1 counts as reported today and is indistinguishable from one
+                # the model simply answered; tools/report-audit can now separate them.
+                emit(log, "agent_event", {"type": "report_provenance", "attempt": attempt,
+                                          "notes": provenance,
+                                          "repaired": any(n.startswith(("NESTED", "PARTIAL"))
+                                                          for n in provenance)})
+                if report is None:
+                    # The evidence, kept rather than described. A report that did not arrive is
+                    # the single most common non-success outcome here, and every past diagnosis
+                    # of it worked from token counts because the text itself was never written
+                    # down. Bounded, because a reasoning channel can run to thousands of tokens
+                    # and this is a diagnostic, not an archive.
+                    message = choice.get("message") or {}
+                    emit(log, "agent_event", {
+                        "type": "report_lost", "attempt": attempt,
+                        "finishReason": choice.get("finish_reason"),
+                        "contentChars": len(final),
+                        "reasoningChars": len(message.get("reasoning_content") or ""),
+                        "contentTail": final[-600:],
+                        "reasoningTail": (message.get("reasoning_content") or "")[-900:],
+                        "rawTail": (message.get("_raw_harmony") or "")[-600:]})
+                    emit(log, "agent_event", {"type": "error", "error": {"message": (
+                        f"report turn {attempt}: no JSON object in "
+                        f"{len(final)} chars (finish_reason="
+                        f"{choice.get('finish_reason')})")}})
+            except Exception as error:  # noqa: BLE001
+                emit(log, "agent_event", {"type": "error", "error": {
+                    "message": f"report turn: {type(error).__name__}: {error}"}})
+                break
+
+        # A round whose conclusion was discarded by the parser and then recovered is not an
+        # error round, and labelling it one would send the journal's classifier to the wrong
+        # outcome. This happened on the very first native run: four clean tool calls, the work
+        # verified, then HTTP 500 "does not match the expected peg-native format" on the turn the
+        # model tried to conclude — and the no-tools report turn recovered a complete report.
+        # Under the rented loop that round is recorded as patch-ok-no-report.
+        if finish == "error" and report is not None:
+            finish = "recovered-report"
+
+        if pruned or warnings:
+            emit(log, "agent_event", {"type": "loop_stats", "pruned": pruned,
+                                      "syntaxWarnings": warnings, "finalDepth": depth})
+        emit(log, "run_result", {"finishReason": finish,
+                                 "usage": {"inputTokens": totals["in"],
+                                           "outputTokens": totals["out"]},
+                                 "text": json.dumps(report) if report else ""})
+
+    args.result.write_text(json.dumps(report) if report is not None else "")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

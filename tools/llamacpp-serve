@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 #
-# llamacpp-serve — start, stop or inspect a llama-server for one registered model.
+# llamacpp-serve — start, stop or inspect llama-server in single-model or router mode.
 #
 #   tools/llamacpp-serve start <model> [context]
+#   tools/llamacpp-serve foreground-router
 #   tools/llamacpp-serve stop
 #   tools/llamacpp-serve status
 #
@@ -15,14 +16,14 @@
 # End to end through Cline: 4/4 correct edits via llama.cpp, 1/3 via ollama. See
 # docs/ollama-issue-draft.md.
 #
-# One model at a time, deliberately. A 16 GB card cannot hold gpt-oss and gemma together, and two
-# resident models would evict each other mid-run — the same contention the bench lock exists to
-# prevent. `start` stops whatever was running first.
+# One resident model at a time, deliberately. Router mode may advertise several models, but
+# --models-max 1 prevents a 16 GB card from trying to hold gpt-oss and gemma together. `start`
+# and router autoload both replace the resident model rather than stacking them.
 
 set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-LLAMA_SERVER="${LLAMA_SERVER:-$HOME/.local/opt/llamacpp/llama-b10331/llama-server}"
+LLAMA_SERVER="${LLAMA_SERVER:-$HOME/.local/opt/llamacpp/prism-b10777-e3de715/llama-prism-b10777-e3de715/llama-server}"
 PORT="${LLAMACPP_PORT:-8071}"
 
 # Where the server listens, and where clients look for it. Separate variables because they answer
@@ -58,6 +59,10 @@ SERVING="$STATE_DIR/llamacpp.model"
 # must come from Hugging Face rather than from ollama's blob store.
 model_path() {
     case "$1" in
+    qwen4-35b-a3b-nvfp4) echo "${QWEN4_NVFP4_GGUF:-$HOME/.cache/agent-handoff/models/qwen4-nvfp4/qwen4-35b-a3b-iq4_nl-nvfp4.gguf}" ;;
+    qwen4-35b-a3b) echo "${QWEN4_GGUF:-$HOME/.local/share/qwen4-test/model/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf}" ;;
+    bonsai-2-27b-pq2_0) echo "${BONSAI2_27B_PQ2_GGUF:-$HOME/.cache/agent-handoff/models/bonsai-2-27b/Ternary-Bonsai-2-27B-PQ2_0.gguf}" ;;
+    gemma-4-12b) echo "${GEMMA4_12B_GGUF:-$HOME/.cache/agent-handoff/models/gemma-4-12b-it-qat-q4_0.gguf}" ;;
     gpt-oss-20b) echo "${GPTOSS_GGUF:-$HOME/.cache/agent-handoff/models/gpt-oss-20b-MXFP4.gguf}" ;;
     # LFM2.5-8B-A1B, hybrid convolution + attention MoE: 8.3B total, ~1.5B active per token.
     # Q8_0 from LiquidAI's own repo, NOT ollama's blob and NOT a low quant, for two separate
@@ -75,6 +80,16 @@ model_path() {
     # not about what the model emits -- every Qwen tried here also declared tools and emitted them
     # as TEXT. tools/engine-conformance is the gate, and it runs before any round.
     lfm2.5-8b) echo "${LFM_GGUF:-$HOME/.cache/agent-handoff/models/LFM2.5-8B-A1B-Q8_0.gguf}" ;;
+    # Named local copy used by the Open WebUI router. Keep this separate from gemma4-agentic-12b:
+    # they are different packages with different templates and quantisation.
+    # xtools-at DeepSeek-V4-Pro-Qwen3.5-9B UNCENSORED (heretic), Q8_0 GGUF from mradermacher
+    # (the original HF repo ships safetensors only). Open WebUI chat model; vision via mmproj.
+    deepseek-v4-qwen35-9b) echo "${DSV4_QWEN35_GGUF:-$HOME/.cache/agent-handoff/models/deepseek-v4-pro-qwen35-9b/DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-heretic.Q8_0.gguf}" ;;
+    gemma4-v2) echo "${GEMMA4_V2_GGUF:-$HOME/.cache/agent-handoff/models/gemma4-v2-Q6_K.gguf}" ;;
+    # Official Ornith 1.5 Q8_0 GGUF. Keep this distinct from ornith-9b below, which is the older
+    # Ornith 1.0 Ollama blob. The router starts at 32K context so the 9.79 GB weights retain safe
+    # headroom on the 16 GB GPU; increase only after a measured residency check.
+    ornith-1.5-9b) echo "${ORNITH15_GGUF:-$HOME/.cache/agent-handoff/models/Ornith-1.5-9B-Q8_0.gguf}" ;;
     # gemma-4-12B-agentic-fable5-composer2.5-v2-3.5x-tau2, Q8_0, pulled with
     # `ollama pull hf.co/yuxinlu1/...`. Pointed at ollama's blob because an hf.co pull stores the
     # publisher's GGUF unmodified, unlike ollama's own builds.
@@ -137,7 +152,7 @@ model_path() {
     esac
 }
 
-usage() { echo "usage: llamacpp-serve {start <model> [context]|foreground <model> [context]|rotate-log|stop|status|calibrate <model>|residency <log> [rss-kb]}" >&2; }
+usage() { echo "usage: llamacpp-serve {start <model> [context]|foreground <model> [context]|foreground-router|rotate-log|stop|status|calibrate <model>|residency <log> [rss-kb]}" >&2; }
 
 # When a systemd unit owns the server, go through it rather than around it.
 #
@@ -154,6 +169,121 @@ usage() { echo "usage: llamacpp-serve {start <model> [context]|foreground <model
 # So the context lives in one file, this script writes it, and the unit reads it.
 UNIT="${LLAMACPP_UNIT:-monolith-llama.service}"
 CONTEXT_FILE="$STATE_DIR/llamacpp.context"
+ROUTER_MODELS_DIR="${LLAMACPP_ROUTER_MODELS_DIR:-$STATE_DIR/router-models}"
+ROUTER_PRESET="${LLAMACPP_ROUTER_PRESET:-$STATE_DIR/llamacpp-router.ini}"
+ROUTER_MODELS="${LLAMACPP_ROUTER_MODELS:-gpt-oss-20b lfm2.5-8b gemma4-v2 ornith-1.5-9b}"
+ROUTER_MODELS_MAX="${LLAMACPP_ROUTER_MODELS_MAX:-1}"
+ROUTER_TOOLS="${LLAMACPP_ROUTER_TOOLS:-all}"
+ROUTER_TOOLS_RUNTIME="${LLAMACPP_ROUTER_TOOLS_RUNTIME:-docker:alpine:3.23}"
+
+model_context_file() { echo "$STATE_DIR/llamacpp.context.$1"; }
+
+model_context() {
+    local model="$1" value="" file
+    file="$(model_context_file "$model")"
+    [[ -f "$file" ]] && value="$(cat "$file" 2>/dev/null)"
+    if [[ -z "$value" && "$model" == "gpt-oss-20b" && -f "$CONTEXT_FILE" ]]; then
+        value="$(cat "$CONTEXT_FILE" 2>/dev/null)"
+    fi
+    if ! [[ "$value" =~ ^[0-9]+$ ]]; then
+        case "$model" in
+        qwen4-35b-a3b|qwen4-35b-a3b-nvfp4) value=4096 ;;
+        gpt-oss-20b) value=98304 ;;
+        ornith-1.5-9b) value=131072 ;;
+        *)           value=32768 ;;
+        esac
+    fi
+    echo "$value"
+}
+
+prepare_router() {
+    [[ -x "$LLAMA_SERVER" ]] || { echo "llama-server not found: $LLAMA_SERVER" >&2; return 1; }
+    [[ "$ROUTER_MODELS_MAX" =~ ^[1-9][0-9]*$ ]] || {
+        echo "LLAMACPP_ROUTER_MODELS_MAX must be a positive integer" >&2
+        return 64
+    }
+
+    mkdir -p "$ROUTER_MODELS_DIR" "$(dirname "$ROUTER_PRESET")"
+
+    local model gguf context
+    for model in $ROUTER_MODELS; do
+        gguf="$(model_path "$model")"
+        [[ -n "$gguf" ]] || { echo "unknown router model: $model" >&2; return 64; }
+        [[ -f "$gguf" ]] || { echo "GGUF not found for $model: $gguf" >&2; return 1; }
+        ln -sfn "$gguf" "$ROUTER_MODELS_DIR/$model.gguf"
+    done
+
+    {
+        echo "version = 1"
+        echo
+        echo "[*]"
+        echo "jinja = true"
+        if [[ -n "${LLAMACPP_ROUTER_FIT_TARGET:-}" ]]; then
+            echo "fit-target = $LLAMACPP_ROUTER_FIT_TARGET"
+        else
+            echo "n-gpu-layers = 999"
+        fi
+        echo "cache-type-k = q8_0"
+        echo "cache-type-v = q8_0"
+        echo "c = 32768"
+        echo "stop-timeout = 30"
+        echo
+        for model in $ROUTER_MODELS; do
+            context="$(model_context "$model")"
+            echo "[$model]"
+            echo "c = $context"
+            if [[ "$model" == qwen4-35b-a3b || "$model" == qwen4-35b-a3b-nvfp4 ]]; then
+                # Resolve sibling GGUF shards relative to the original filename.
+                echo "model = $(model_path "$model")"
+                echo "parallel = 1"
+                echo "threads = 4"
+                if [[ "$model" == qwen4-35b-a3b ]]; then
+                    echo "fit = off"
+                    echo "n-gpu-layers = all"
+                    echo "cpu-moe = true"
+                    echo "moe-cache-mib = 8880"
+                    echo "moe-cache-cpu-share = 0.90"
+                    echo "override-tensor = per_layer_token_embd=CPU"
+                    echo "flash-attn = on"
+                    echo "threads-batch = 8"
+                    echo "lazy-mode = off"
+                else
+                    echo "lazy-mode = auto"
+                fi
+            fi
+            if [[ "$model" == "ornith-1.5-9b" ]]; then
+                echo "flash-attn = on"
+            fi
+            if [[ "$model" == "bonsai-2-27b-pq2_0" ]]; then
+                # Text-only coding profile: no vision projector allocation.
+                echo "flash-attn = on"
+                echo "parallel = 1"
+                echo "kv-unified = true"
+                echo "fit = off"
+                echo "temp = 1.0"
+                echo "top-p = 0.95"
+                echo "top-k = 20"
+                echo "min-p = 0.05"
+                echo "repeat-penalty = 1.0"
+                echo 'chat-template-kwargs = {"reasoning_effort":"medium"}'
+            fi
+            if [[ "$model" == "deepseek-v4-qwen35-9b" ]]; then
+                echo "flash-attn = on"
+                echo "mmproj = ${DSV4_QWEN35_MMPROJ:-$HOME/.cache/agent-handoff/models/deepseek-v4-pro-qwen35-9b/DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-heretic.mmproj-Q8_0.gguf}"
+            fi
+            if [[ "$model" == "gemma-4-12b" ]]; then
+                echo "flash-attn = on"
+                echo "mmproj = ${GEMMA4_12B_MMPROJ:-$HOME/.cache/agent-handoff/models/mmproj-gemma-4-12b-it-qat-q4_0.gguf}"
+            fi
+            echo
+        done
+    } >"$ROUTER_PRESET"
+}
+
+unit_uses_router() {
+    unit_present && systemctl --user cat "$UNIT" 2>/dev/null |
+        grep -qE '^ExecStart=.*llamacpp-serve[[:space:]]+foreground-router([[:space:]]|$)'
+}
 
 unit_present() {
     [[ "${LLAMACPP_IGNORE_UNIT:-0}" == 1 ]] && return 1
@@ -237,6 +367,26 @@ cmd_foreground() {
     printf '%s\n' "$model" >"$SERVING"
     exec "$LLAMA_SERVER" -m "$gguf" --jinja -c "$context" -ngl 999 \
         --host "$BIND" --port "$PORT" -ctk q8_0 -ctv q8_0 \
+        ${LLAMACPP_EXTRA_ARGS:-}
+}
+
+# The systemd/Open WebUI entry point. The router advertises every configured model but keeps at
+# most one child loaded, so choosing another model swaps GPU residency instead of overcommitting
+# the card. Short symlink names are deliberate: existing clients already send gpt-oss-20b rather
+# than the source GGUF filename.
+cmd_foreground_router() {
+    prepare_router || return
+
+    local loaded
+    while read -r loaded; do
+        [[ -z "$loaded" ]] || ollama stop "$loaded" >/dev/null 2>&1
+    done < <(ollama ps 2>/dev/null | awk 'NR>1 {print $1}')
+
+    rm -f "$SERVING"
+    exec "$LLAMA_SERVER" --models-dir "$ROUTER_MODELS_DIR" --models-preset "$ROUTER_PRESET" \
+        --models-max "$ROUTER_MODELS_MAX" --models-autoload --jinja --ui \
+        --tools "$ROUTER_TOOLS" --tools-runtime "$ROUTER_TOOLS_RUNTIME" \
+        --host "$BIND" --port "$PORT" \
         ${LLAMACPP_EXTRA_ARGS:-}
 }
 
@@ -373,7 +523,27 @@ cmd_residency() {
 
 cmd_status() {
     if curl -fsS --max-time 3 "http://$HOST:$PORT/health" >/dev/null 2>&1; then
-        echo "llama-server: up on :$PORT serving $(cat "$SERVING" 2>/dev/null || echo unknown)"
+        local models
+        models="$(curl -fsS --max-time 3 "http://$HOST:$PORT/v1/models" 2>/dev/null)"
+        local router_status
+        router_status="$(MODELS_JSON="$models" python3 -c '
+import json, os, sys
+try:
+    data = json.loads(os.environ["MODELS_JSON"]).get("data", [])
+except (KeyError, ValueError):
+    sys.exit(1)
+if not data or not any("status" in item for item in data):
+    sys.exit(1)
+for item in data:
+    status = item.get("status", {}).get("value", "unknown")
+    print(f"  {item.get('"'"'id'"'"', '"'"'unknown'"'"')}: {status}")
+' 2>/dev/null)"
+        if [[ -n "$router_status" ]]; then
+            echo "llama-server router: up on :$PORT"
+            printf '%s\n' "$router_status"
+        else
+            echo "llama-server: up on :$PORT serving $(cat "$SERVING" 2>/dev/null || echo unknown)"
+        fi
         return 0
     fi
     echo "llama-server: down"
@@ -424,6 +594,12 @@ cmd_start() {
 
     mkdir -p "$STATE_DIR"
 
+    local router_unit=0 context_file="$CONTEXT_FILE"
+    if unit_uses_router; then
+        router_unit=1
+        context_file="$(model_context_file "$model")"
+    fi
+
     # The context this run is asking for, recorded before anything starts, because the unit reads
     # it on the way up and `status` reports against it.
     #
@@ -433,16 +609,16 @@ cmd_start() {
     # running 98304 -- a silent stack change, which is the confound that cost an overnight queue
     # forty minutes once and is exactly what HANDOFF_EXPECT_CTX exists to catch.
     local previous_context=""
-    [[ -f "$CONTEXT_FILE" ]] && previous_context="$(cat "$CONTEXT_FILE" 2>/dev/null)"
+    [[ -f "$context_file" ]] && previous_context="$(cat "$context_file" 2>/dev/null)"
     _restore_context() {
         if [[ -n "$previous_context" ]]; then
-            printf '%s\n' "$previous_context" >"$CONTEXT_FILE"
+            printf '%s\n' "$previous_context" >"$context_file"
             echo "note: start failed; context file left at $previous_context, as it was." >&2
         else
-            rm -f "$CONTEXT_FILE"
+            rm -f "$context_file"
         fi
     }
-    printf '%s\n' "$context" >"$CONTEXT_FILE"
+    printf '%s\n' "$context" >"$context_file"
 
     # The unit names ONE model in its ExecStart. Restarting it to serve a different one starts the
     # unit's model instead, silently: `start lfm2.5-8b` brought up gpt-oss three times running,
@@ -495,13 +671,33 @@ cmd_start() {
     local i
     for i in $(seq 1 100); do
         if curl -fsS --max-time 2 "http://$HOST:$PORT/health" >/dev/null 2>&1; then
+            local serving_path="" props_url="http://$HOST:$PORT/props"
+            if (( router_unit )); then
+                if ! curl -fsS --max-time 180 -H 'Content-Type: application/json' \
+                    -d "{\"model\":\"$model\"}" "http://$HOST:$PORT/models/load" >/dev/null; then
+                    echo "router is healthy, but could not load $model" >&2
+                    _restore_context
+                    return 1
+                fi
+                props_url+="?model=$model&autoload=false"
+                local load_wait
+                for load_wait in $(seq 1 100); do
+                    serving_path="$(curl -fsS --max-time 5 "$props_url" 2>/dev/null |
+                        python3 -c 'import json,sys; print(json.load(sys.stdin).get("model_path",""))' 2>/dev/null)"
+                    [[ -n "$serving_path" ]] && break
+                    sleep 3
+                done
+            else
+                serving_path="$(curl -fsS --max-time 5 "$props_url" 2>/dev/null |
+                    python3 -c 'import json,sys; print(json.load(sys.stdin).get("model_path",""))' 2>/dev/null)"
+            fi
             # A health check answers the question "is something listening", which is not the
             # question. Confirm the port is serving the GGUF that was asked for, or a stale server
             # will pass for a new one — see the note in cmd_stop.
-            local serving_path
-            serving_path="$(curl -fsS --max-time 5 "http://$HOST:$PORT/props" 2>/dev/null |
-                python3 -c 'import json,sys; print(json.load(sys.stdin).get("model_path",""))' 2>/dev/null)"
-            if [[ "$serving_path" != "$gguf" ]]; then
+            local expected_path serving_resolved
+            expected_path="$(readlink -f "$gguf" 2>/dev/null || echo "$gguf")"
+            serving_resolved="$(readlink -f "$serving_path" 2>/dev/null || echo "$serving_path")"
+            if [[ "$serving_resolved" != "$expected_path" ]]; then
                 echo "port $PORT is answering, but with the wrong model." >&2
                 echo "  asked for: $gguf" >&2
                 echo "  serving:   ${serving_path:-<unknown>}" >&2
@@ -510,7 +706,11 @@ cmd_start() {
                 return 1
             fi
             printf '%s\n' "$model" >"$SERVING"
-            echo "llama-server: up on :$PORT serving $model at ${context} context"
+            if (( router_unit )); then
+                echo "llama-server router: up on :$PORT with $model loaded at ${context} context"
+            else
+                echo "llama-server: up on :$PORT serving $model at ${context} context"
+            fi
             nvidia-smi --query-gpu=memory.used,memory.free --format=csv,noheader 2>/dev/null |
                 sed 's/^/  GPU: /'
             local pid rss=""
@@ -521,7 +721,11 @@ cmd_start() {
             cmd_residency "$LOG" "$rss" || true
             return 0
         fi
-        pgrep -f "$LLAMA_SERVER" >/dev/null 2>&1 || break
+        if (( router_unit )); then
+            systemctl --user is-failed --quiet "$UNIT" && break
+        else
+            pgrep -f "$LLAMA_SERVER" >/dev/null 2>&1 || break
+        fi
         sleep 3
     done
     echo "llama-server failed to become healthy; last log lines:" >&2
@@ -538,6 +742,7 @@ status) cmd_status ;;
 # tested without a GPU, which is the only way it would ever have been tested at all.
 calibrate) shift; [[ $# -ge 1 ]] || { usage; exit 64; }; cmd_calibrate "$@" ;;
 foreground) shift; [[ $# -ge 1 ]] || { usage; exit 64; }; cmd_foreground "$@" ;;
+foreground-router) shift; cmd_foreground_router "$@" ;;
 rotate-log) shift; cmd_rotate_log "$@" ;;
 residency) shift; [[ $# -ge 1 ]] || { usage; exit 64; }; cmd_residency "$@" ;;
 *)      usage; exit 64 ;;

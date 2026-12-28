@@ -1,0 +1,222 @@
+{
+  "gpt-oss-baseline": {
+    "model": "gpt-oss-20b",
+    "temperature": 0.6,
+    "sampling": {},
+    "expected_context": 98304,
+    "description": "Control: temperature 0.6 and otherwise llama.cpp server defaults."
+  },
+  "ornith-recommended": {
+    "model": "ornith-1.5-9b",
+    "temperature": 0.6,
+    "sampling": {
+      "top_p": 0.95,
+      "top_k": 20,
+      "min_p": 0
+    },
+    "expected_context": 131072,
+    "description": "Ornith 1.5 coding profile requested for the controlled comparison."
+  },
+  "omnicoder-q6": {
+    "model": "omnicoder-q6",
+    "temperature": 0.3,
+    "sampling": {
+      "top_p": 0.95,
+      "top_k": 20,
+      "min_p": 0
+    },
+    "expected_context": 32768,
+    "server_profile": "candidate-server32k-one-slot-thinking-off"
+  },
+  "qwen3-14b-q4": {
+    "model": "qwen3-14b-q4",
+    "temperature": 0.6,
+    "sampling": {
+      "top_p": 0.95,
+      "top_k": 20,
+      "min_p": 0
+    },
+    "expected_context": 32768,
+    "server_profile": "candidate-server32k-one-slot-thinking-on"
+  },
+  "ornith-q6-32k": {
+    "model": "ornith-q6",
+    "temperature": 0.6,
+    "sampling": {
+      "top_p": 0.95,
+      "top_k": 20,
+      "min_p": 0
+    },
+    "expected_context": 32768,
+    "server_profile": "candidate-server32k-one-slot-thinking-on"
+  },
+  "ornith-q8-32k": {
+    "model": "ornith-q8",
+    "temperature": 0.6,
+    "sampling": {
+      "top_p": 0.95,
+      "top_k": 20,
+      "min_p": 0
+    },
+    "expected_context": 32768,
+    "server_profile": "candidate-server32k-one-slot-thinking-on"
+  },
+  "gpt-oss-32k": {
+    "model": "gpt-oss-20b",
+    "temperature": 0.6,
+    "sampling": {},
+    "expected_context": 32768,
+    "server_profile": "candidate-server32k-one-slot"
+  },
+  "ornith-q6-direct": {
+    "model": "ornith-q6-direct",
+    "temperature": 0.6,
+    "sampling": {
+      "top_p": 0.95,
+      "top_k": 20,
+      "min_p": 0,
+      "presence_penalty": 0,
+      "frequency_penalty": 0,
+      "repeat_penalty": 1
+    },
+    "expected_context": 32768,
+    "server_profile": "candidate-server-v2-32k-one-slot-direct",
+    "experimental_mode": true,
+    "source": "https://huggingface.co/ornith-ai/Ornith-1.5-9B#quickstart"
+  },
+  "ornith-q6-budget512": {
+    "model": "ornith-q6-budget512",
+    "temperature": 0.6,
+    "sampling": {
+      "top_p": 0.95,
+      "top_k": 20,
+      "min_p": 0,
+      "presence_penalty": 0,
+      "frequency_penalty": 0,
+      "repeat_penalty": 1
+    },
+    "expected_context": 32768,
+    "server_profile": "candidate-server-v2-32k-one-slot-budget512",
+    "experimental_mode": true,
+    "source": "https://huggingface.co/ornith-ai/Ornith-1.5-9B#quickstart"
+  },
+  "qwen3-14b-direct": {
+    "model": "qwen3-14b-direct",
+    "temperature": 0.7,
+    "sampling": {
+      "top_p": 0.8,
+      "top_k": 20,
+      "min_p": 0,
+      "presence_penalty": 0,
+      "frequency_penalty": 0,
+      "repeat_penalty": 1
+    },
+    "expected_context": 32768,
+    "server_profile": "candidate-server-v2-32k-one-slot-thinking-off",
+    "source": "https://huggingface.co/Qwen/Qwen3-14B#enable_thinkingfalse"
+  },
+  "qwen35-q6": {
+    "expected_context": 32768,
+    "source": "https://huggingface.co/Qwen/Qwen3.5-9B/blob/c202236235762e1c871ad0ccb60c8ee5ba337b9a/README.md",
+    "quantization_provider": "Unsloth Q6_K; pinnedmanifest",
+    "model": "qwen35-q6",
+    "temperature": 0.6,
+    "sampling": {
+      "top_p": 0.95,
+      "top_k": 20,
+      "min_p": 0,
+      "presence_penalty": 0,
+      "frequency_penalty": 0,
+      "repeat_penalty": 1
+    },
+    "server_profile": "candidate-server-v3-32k-one-slot-thinking-on"
+  },
+  "qwen35-q6-direct": {
+    "expected_context": 32768,
+    "source": "https://huggingface.co/Qwen/Qwen3.5-9B/blob/c202236235762e1c871ad0ccb60c8ee5ba337b9a/README.md",
+    "quantization_provider": "Unsloth Q6_K; pinnedmanifest",
+    "model": "qwen35-q6-direct",
+    "temperature": 0.7,
+    "sampling": {
+      "top_p": 0.8,
+      "top_k": 20,
+      "min_p": 0,
+      "presence_penalty": 1.5,
+      "frequency_penalty": 0,
+      "repeat_penalty": 1
+    },
+    "server_profile": "candidate-server-v3-32k-one-slot-thinking-off",
+    "experimental_mode": true
+  },
+  "gpt-oss-96k": {
+    "model": "gpt-oss-96k",
+    "temperature": 0.6,
+    "sampling": {},
+    "expected_context": 98304,
+    "server_profile": "candidate-server32k-one-slot",
+    "derived_from_profile": "gpt-oss-32k",
+    "context_fit_unverified": true
+  },
+  "ornith-q8-128k": {
+    "model": "ornith-q8-128k",
+    "temperature": 0.6,
+    "sampling": {
+      "top_p": 0.95,
+      "top_k": 20,
+      "min_p": 0
+    },
+    "expected_context": 131072,
+    "server_profile": "candidate-server32k-one-slot-thinking-on",
+    "derived_from_profile": "ornith-q8-32k",
+    "context_fit_unverified": true
+  },
+  "ornith-q6-direct-128k": {
+    "model": "ornith-q6-direct-128k",
+    "temperature": 0.6,
+    "sampling": {
+      "top_p": 0.95,
+      "top_k": 20,
+      "min_p": 0,
+      "presence_penalty": 0,
+      "frequency_penalty": 0,
+      "repeat_penalty": 1
+    },
+    "expected_context": 131072,
+    "server_profile": "candidate-server-v2-32k-one-slot-direct",
+    "experimental_mode": true,
+    "source": "https://huggingface.co/ornith-ai/Ornith-1.5-9B#quickstart",
+    "derived_from_profile": "ornith-q6-direct",
+    "context_fit_unverified": true
+  },
+  "omnicoder-q6-128k": {
+    "model": "omnicoder-q6-128k",
+    "temperature": 0.3,
+    "sampling": {
+      "top_p": 0.95,
+      "top_k": 20,
+      "min_p": 0
+    },
+    "expected_context": 131072,
+    "server_profile": "candidate-server32k-one-slot-thinking-off",
+    "derived_from_profile": "omnicoder-q6",
+    "context_fit_unverified": true
+  },
+  "qwen35-q6-128k": {
+    "expected_context": 131072,
+    "source": "https://huggingface.co/Qwen/Qwen3.5-9B/blob/c202236235762e1c871ad0ccb60c8ee5ba337b9a/README.md",
+    "quantization_provider": "Unsloth Q6_K; pinnedmanifest",
+    "model": "qwen35-q6-128k",
+    "temperature": 0.6,
+    "sampling": {
+      "top_p": 0.95,
+      "top_k": 20,
+      "min_p": 0,
+      "presence_penalty": 0,
+      "frequency_penalty": 0,
+      "repeat_penalty": 1
+    },
+    "server_profile": "candidate-server-v3-32k-one-slot-thinking-on",
+    "derived_from_profile": "qwen35-q6",
+    "context_fit_unverified": true
+  }
+}

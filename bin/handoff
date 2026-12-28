@@ -58,6 +58,12 @@ _handoff_real_self() {
 MODE="${1:-}"
 SLUG="${2:-}"
 
+if [[ "$MODE" == "run" ]]; then
+    HANDOFF_HOME="$(cd "$(dirname "$(_handoff_real_self)")/.." && pwd)"
+    shift
+    exec python3 "$HANDOFF_HOME/tools/general-agent/run.py" "$@"
+fi
+
 if [[ "$MODE" == "init" ]]; then
     # Everything a project needs before its first run, and nothing else. Idempotent: safe to run
     # on a project that is already set up, which is what makes it safe for a skill to call.

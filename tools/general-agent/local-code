@@ -1,0 +1,449 @@
+#!/usr/bin/env python3
+"""Experimental generic local coding front door; always works on a copied workspace."""
+
+from __future__ import annotations
+
+import argparse, datetime as dt, fcntl, hashlib, json, os, pathlib, shlex, shutil
+import signal, socket, subprocess, sys, tempfile, time, urllib.parse, urllib.request
+
+BASE = pathlib.Path(__file__).resolve().parent
+RUNTIME, PROFILES = BASE / "runtime", BASE / "profiles.json"
+LOCK = pathlib.Path("/tmp/agent-handoff-gpu.lock")
+SYSTEM = ("You are a local coding agent. Inspect this repository and applicable AGENTS.md files, "
+          "find the relevant files, implement "
+          "the smallest correct change, and test it. Preserve unrelated behavior. Leave changes "
+          "uncommitted. Report only checks you actually ran.")
+ENV = {"APP_ENV":"testing","APP_DEBUG":"false","APP_KEY":"base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+       "APP_URL":"http://localhost","DB_CONNECTION":"sqlite","DB_DATABASE":":memory:","DB_URL":"",
+       "CACHE_STORE":"array","SESSION_DRIVER":"array","QUEUE_CONNECTION":"sync","MAIL_MAILER":"array",
+       "LOG_CHANNEL":"stderr","BROADCAST_CONNECTION":"null","PULSE_ENABLED":"false",
+       "NIGHTWATCH_ENABLED":"false","TELESCOPE_ENABLED":"false","PENNANT_STORE":"array","MEMORY_ENABLED":"false"}
+EXCLUDED_DIRS = {".git","vendor","node_modules",".handoff",".omx",".omc",".cache","bootstrap/cache",
+                 "storage/framework/cache","storage/framework/sessions","storage/framework/testing","storage/framework/views","storage/logs"}
+RUNTIME_PREFIXES=(".handoff/","bootstrap/cache/","storage/framework/cache/","storage/framework/sessions/","storage/framework/testing/","storage/framework/views/","storage/logs/")
+
+def now(): return dt.datetime.now(dt.timezone.utc)
+def digest(path):
+    h=hashlib.sha256()
+    with open(path,"rb") as f:
+        for chunk in iter(lambda:f.read(1024*1024),b""): h.update(chunk)
+    return h.hexdigest()
+def dump(path,value): path.write_text(json.dumps(value,indent=2,sort_keys=True)+"\n")
+def normalize_diff_headers(value):
+    lines=[]
+    for line in value.splitlines(keepends=True):
+        if line.startswith("diff --git "):
+            parts=shlex.split(line)
+            paths=parts[2:] if len(parts)==4 else None
+            if paths is None:
+                payload=line[len("diff --git "):].rstrip("\n")
+                midpoint=(len(payload)-1)//2
+                if midpoint>=0 and payload[midpoint]==" " and payload[:midpoint]==payload[midpoint+1:]:
+                    paths=[payload[:midpoint],payload[midpoint+1:]]
+                else:
+                    split_at=payload.rfind(" b/")
+                    if split_at>0: paths=[payload[:split_at],payload[split_at+1:]]
+            if paths and paths[0][:2] in ("a/","b/") and paths[1][:2] in ("a/","b/"):
+                left,right="a/"+paths[0][2:],"b/"+paths[1][2:]
+                quote=lambda p: p if not any(c.isspace() or c in '\"\\' for c in p) else json.dumps(p,ensure_ascii=False)
+                line=f"diff --git {quote(left)} {quote(right)}\n"
+        lines.append(line)
+    return "".join(lines)
+def port():
+    with socket.socket() as s: s.bind(("127.0.0.1",0)); return s.getsockname()[1]
+def stop(p):
+    if p and p.poll() is None:
+        try: os.killpg(p.pid,signal.SIGTERM)
+        except ProcessLookupError: pass
+        try:p.wait(2)
+        except subprocess.TimeoutExpired:
+            try: os.killpg(p.pid,signal.SIGKILL)
+            except ProcessLookupError: pass
+            p.wait()
+def parse_deadline(raw):
+    if not raw:return None
+    value=dt.datetime.fromisoformat(raw.replace("Z","+00:00"))
+    if value.tzinfo is None: raise ValueError("--deadline requires timezone")
+    return value.astimezone(dt.timezone.utc)
+def acquire(deadline):
+    f=LOCK.open("a")
+    while deadline is None or now()<deadline:
+        try: fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB); return f
+        except BlockingIOError: time.sleep(.5)
+    f.close(); raise TimeoutError("deadline reached waiting for GPU lock")
+
+def excluded(rel, declared_roots=()):
+    p=pathlib.PurePosixPath(rel); parts=p.parts; base=p.name.lower()
+    for root in declared_roots:
+        if rel==root or rel.startswith(root+"/"): return f"declared excluded directory: {root}"
+    for banned in EXCLUDED_DIRS:
+        needle=pathlib.PurePosixPath(banned).parts
+        if any(parts[index:index+len(needle)]==needle for index in range(len(parts)-len(needle)+1)):
+            return "excluded directory"
+    if any(part.startswith(".env") for part in parts): return "environment file"
+    if base in {"id_rsa","id_ed25519","credentials.json","secrets.json"} or base.endswith((".pem",".key")):
+        return "secret-like file"
+    return None
+
+def inventory(repo, declared_roots=()):
+    tracked=False
+    try:
+        top=subprocess.run(["git","-C",str(repo),"rev-parse","--show-toplevel"],capture_output=True,text=True,timeout=5)
+        tracked=top.returncode==0 and pathlib.Path(top.stdout.strip()).resolve()==repo
+    except Exception: pass
+    if tracked:
+        raw=subprocess.run(["git","-C",str(repo),"ls-files","--cached","--others","--exclude-standard","-z"],
+                           capture_output=True,check=True,timeout=20).stdout
+        names=[x.decode("utf-8","surrogateescape") for x in raw.split(b"\0") if x]
+        mode="git-ls-files"
+    else:
+        names=[]
+        for current,dirs,files in os.walk(repo,topdown=True,followlinks=False):
+            root=pathlib.Path(current)
+            for name in list(dirs):
+                path=root/name; rel=path.relative_to(repo).as_posix()
+                if excluded(rel,declared_roots): dirs.remove(name)
+                elif path.is_symlink(): names.append(rel); dirs.remove(name)
+            names.extend((root/name).relative_to(repo).as_posix() for name in files)
+        mode="filesystem"
+    selected=[]; omitted={}; unsafe=[]; total=0
+    for rel in sorted(set(names)):
+        reason=excluded(rel,declared_roots)
+        if reason: omitted[rel]=reason; continue
+        src=repo/rel
+        if not src.exists() and not src.is_symlink(): omitted[rel]="missing"; continue
+        if src.is_symlink():
+            target=os.readlink(src)
+            if os.path.isabs(target): unsafe.append({"path":rel,"target":target,"reason":"absolute target"}); continue
+            resolved=(src.parent/target).resolve()
+            try: resolved.relative_to(repo)
+            except ValueError: unsafe.append({"path":rel,"target":target,"reason":"escapes repository"}); continue
+        elif not src.is_file(): continue
+        total += src.lstat().st_size; selected.append(rel)
+    return mode,selected,omitted,unsafe,total
+
+def copy_inventory(repo,dest,paths):
+    dest.mkdir(parents=True)
+    for rel in paths:
+        src,target=repo/rel,dest/rel; target.parent.mkdir(parents=True,exist_ok=True)
+        if src.is_symlink(): target.symlink_to(os.readlink(src))
+        else: shutil.copy2(src,target)
+def prepare_runtime(root):
+    for rel in ("vendor","bootstrap/cache","storage/framework/cache/data","storage/framework/sessions","storage/framework/testing","storage/framework/views","storage/logs"):
+        (root/rel).mkdir(parents=True,exist_ok=True)
+
+def file_state(path):
+    if path.is_symlink(): return {"type":"symlink","target":os.readlink(path)}
+    if path.is_file(): return {"type":"file","sha256":digest(path),"bytes":path.stat().st_size,"mode":oct(path.stat().st_mode&0o777)}
+    return {"type":"missing"}
+
+def bootstrap_laravel_env(baseline,work):
+    markers=("artisan","bootstrap/app.php")
+    detected=all((baseline/rel).is_file() and not (baseline/rel).is_symlink() for rel in markers)
+    metadata={"kind":"synthetic-empty-laravel-env","detected":detected,"markers":list(markers),
+              "applied":False,"source_env_accessed":False,"host_env_copied":False}
+    if detected:
+        for root in (baseline,work):
+            target=root/".env"
+            if target.exists() or target.is_symlink(): raise RuntimeError("unexpected .env in copied inventory")
+            target.write_bytes(b""); target.chmod(0o600)
+        metadata.update({"applied":True,"baseline_initial":file_state(baseline/".env"),
+                         "candidate_initial":file_state(work/".env")})
+    return metadata
+
+def snapshot(root):
+    out={}
+    for p in sorted(root.rglob("*")):
+        rel=p.relative_to(root).as_posix()
+        if p.is_symlink(): out[rel]={"type":"symlink","target":os.readlink(p)}
+        elif p.is_file(): out[rel]={"type":"file","sha256":digest(p),"bytes":p.stat().st_size,"mode":oct(p.stat().st_mode&0o777)}
+    return out
+def git_semantic_snapshot(value):
+    result={}
+    for path,item in value.items():
+        normalized=dict(item)
+        if normalized.get("type")=="file":
+            mode=int(normalized.pop("mode"),8)
+            normalized["executable"]=bool(mode&0o111)
+        result[path]=normalized
+    return result
+def selected_snapshot(root,paths):
+    out={}
+    for rel in paths:
+        p=root/rel
+        if p.is_symlink(): out[rel]={"type":"symlink","target":os.readlink(p)}
+        elif p.is_file(): out[rel]={"type":"file","sha256":digest(p),"bytes":p.stat().st_size,"mode":oct(p.stat().st_mode&0o777)}
+        else: out[rel]={"type":"missing"}
+    return out
+def unsafe_links(root):
+    found=[]
+    for p in root.rglob("*"):
+        if not p.is_symlink(): continue
+        target=os.readlink(p)
+        if os.path.isabs(target): found.append({"path":p.relative_to(root).as_posix(),"target":target,"reason":"absolute target"}); continue
+        resolved=(p.parent/target).resolve()
+        try: resolved.relative_to(root)
+        except ValueError: found.append({"path":p.relative_to(root).as_posix(),"target":target,"reason":"escapes workspace"})
+    return found
+def coherent_copies(repo,baseline,work,paths,attempts=2,declared_roots=()):
+    evidence=[]
+    for attempt in range(1,attempts+1):
+        shutil.rmtree(baseline,ignore_errors=True); shutil.rmtree(work,ignore_errors=True)
+        source_before=selected_snapshot(repo,paths)
+        try: copy_inventory(repo,baseline,paths); copy_inventory(repo,work,paths)
+        except OSError as error:
+            evidence.append({"attempt":attempt,"source_stable":False,"copies_equal":False,"error":f"{type(error).__name__}: {error}"})
+            continue
+        source_after=selected_snapshot(repo,paths); base=snapshot(baseline); candidate=snapshot(work)
+        refreshed_paths=inventory(repo,declared_roots)[1]
+        inventory_same=refreshed_paths==paths
+        coherent=source_before==base==candidate==source_after and inventory_same
+        evidence.append({"attempt":attempt,"source_stable":source_before==source_after,
+                         "source_matches_copies":source_before==base==candidate,
+                         "copies_equal":base==candidate,"inventory_same":inventory_same})
+        if coherent:return source_before,evidence
+    raise RuntimeError(json.dumps({"reason":"concurrent_source_drift","attempts":evidence}))
+
+def validate_excluded_roots(repo,values):
+    roots=[]
+    for raw in values:
+        path=pathlib.PurePosixPath(raw)
+        normalized=path.as_posix()
+        if (not raw or raw!=normalized or path.is_absolute() or normalized=="."
+                or "\\" in raw or any(part in ("",".","..",".git") for part in path.parts)):
+            raise ValueError(f"invalid --exclude-dir: {raw!r}")
+        target=repo
+        for part in path.parts:
+            target=target/part
+            if target.is_symlink(): raise ValueError(f"--exclude-dir must not traverse a symlink: {raw!r}")
+        try: target.resolve().relative_to(repo)
+        except ValueError: raise ValueError(f"--exclude-dir escapes repository: {raw!r}") from None
+        if not target.is_dir(): raise ValueError(f"--exclude-dir is not a directory: {raw!r}")
+        if normalized not in roots: roots.append(normalized)
+    return roots
+def slot_count(value):
+    values=value.get("data") if isinstance(value,dict) else value
+    if not isinstance(values,list):return None
+    return sum(bool(x.get("is_processing")) for x in values if isinstance(x,dict))
+def slots_idle(samples): return bool(samples and samples[-1].get("active")==0)
+
+def box(work,out,bridge,vendor,writable=True):
+    cmd=["bwrap","--unshare-all","--die-with-parent","--new-session","--ro-bind","/usr","/usr",
+         "--symlink","usr/bin","/bin","--symlink","usr/lib","/lib","--symlink","usr/lib64","/lib64",
+         "--proc","/proc","--dev","/dev","--tmpfs","/tmp","--dir","/etc","--ro-bind","/etc/ld.so.cache","/etc/ld.so.cache",
+         "--ro-bind","/etc/alternatives","/etc/alternatives","--ro-bind","/etc/php","/etc/php","--ro-bind",str(RUNTIME),"/runtime",
+         "--bind" if writable else "--ro-bind",str(work),"/work","--bind",str(out),"/out","--ro-bind",str(vendor),"/work/vendor"]
+    for path in (vendor/"pestphp/pest/.temp",vendor/"pestphp/pest-plugin-browser/.temp"):
+        if path.is_dir(): cmd += ["--tmpfs","/work/vendor/"+path.relative_to(vendor).as_posix()]
+    if bridge: cmd += ["--ro-bind",str(bridge),"/bridge"]
+    cmd += ["--chdir","/work","--clearenv","--setenv","PATH","/usr/bin:/bin","--setenv","HOME","/tmp","--setenv","LANG","C.UTF-8"]
+    for k,v in ENV.items(): cmd += ["--setenv",k,v]
+    return cmd+["--"]
+
+def bridged(inner,child):
+    command=" ".join(shlex.quote(x) for x in child)
+    script=(f"set -e; socat TCP-LISTEN:{inner},bind=127.0.0.1,reuseaddr,fork UNIX-CONNECT:/bridge/proxy.sock & p=$!; "
+            f"trap 'kill $p 2>/dev/null || true; wait $p 2>/dev/null || true' EXIT; ready=0; "
+            f"for x in 1 2 3 4 5 6 7 8 9 10; do python3 -c 'import urllib.request; urllib.request.urlopen(\"http://127.0.0.1:{inner}/health\",timeout=.25).read()' && ready=1 && break; sleep .05; done; "
+            f"test $ready = 1; {command}")
+    return ["bash","-c",script]
+
+def main():
+    ap=argparse.ArgumentParser(prog="local-code")
+    ap.add_argument("--repo",type=pathlib.Path,required=True); ap.add_argument("--profile",choices=tuple(json.loads(PROFILES.read_text())),required=True)
+    ap.add_argument("--request-file",type=pathlib.Path); ap.add_argument("--check-json",action="append",default=[])
+    ap.add_argument("--instructions-file",type=pathlib.Path,action="append",default=[],help="Plain UTF-8 instructions; repeatable (128 KiB total)")
+    ap.add_argument("--output",type=pathlib.Path,required=True); ap.add_argument("--upstream-port",type=int,default=8071)
+    ap.add_argument("--vendor-path",type=pathlib.Path,help="Composer vendor directory (default: LOCAL_CODE_VENDOR or REPO/vendor)")
+    ap.add_argument("--max-seconds",type=int,default=720); ap.add_argument("--max-turns",type=int,default=35)
+    ap.add_argument("--max-tokens",type=int,default=4096); ap.add_argument("--request-timeout",type=int,default=240)
+    ap.add_argument("--max-files",type=int,default=10000); ap.add_argument("--max-bytes",type=int,default=250_000_000)
+    ap.add_argument("--exclude-dir",action="append",default=[],metavar="RELATIVE_ROOT_DIRECTORY")
+    ap.add_argument("--cleanup-seconds",type=int,default=30)
+    ap.add_argument("--deadline"); ap.add_argument("--no-gpu-lock",action="store_true",help=argparse.SUPPRESS)
+    ap.add_argument("request",nargs="*")
+    a=ap.parse_args()
+    if not 1<=a.max_seconds<=720 or not 1<=a.max_turns<=35 or not 128<=a.max_tokens<=16384 or not 1<=a.request_timeout<=300 or a.max_files<1 or a.max_bytes<1 or not 1<=a.cleanup_seconds<=60: ap.error("invalid bound")
+    if a.upstream_port==18080: ap.error("--upstream-port must differ from isolated bridge port 18080")
+    if bool(a.request_file)==bool(a.request): ap.error("provide exactly one of --request-file or trailing request text")
+    repo,out=a.repo.resolve(),a.output.resolve()
+    vendor_arg=a.vendor_path or (pathlib.Path(os.environ["LOCAL_CODE_VENDOR"]) if os.environ.get("LOCAL_CODE_VENDOR") else repo/"vendor")
+    vendor=vendor_arg.resolve()
+    if not repo.is_dir(): ap.error("--repo is unavailable")
+    try: declared_exclusions=validate_excluded_roots(repo,a.exclude_dir)
+    except ValueError as error: ap.error(str(error))
+    if not (vendor/"autoload.php").is_file(): ap.error("Composer vendor is unavailable; use --vendor-path or LOCAL_CODE_VENDOR")
+    try: out.relative_to(repo); ap.error("--output must be outside --repo")
+    except ValueError: pass
+    if out.exists(): ap.error("--output must not already exist")
+    request=a.request_file.read_text() if a.request_file else " ".join(a.request).strip()
+    instruction_blocks=[]; instruction_meta=[]; instruction_bytes=0
+    for path_arg in a.instructions_file:
+        path=path_arg.resolve()
+        if not path.is_file() or path.is_symlink(): ap.error("--instructions-file must be a regular file")
+        raw=path.read_bytes(); instruction_bytes+=len(raw)
+        if instruction_bytes>131072: ap.error("--instructions-file total exceeds 128 KiB")
+        try: content=raw.decode("utf-8")
+        except UnicodeDecodeError: ap.error("--instructions-file must be UTF-8")
+        instruction_blocks.append(f"[{path.name}]\n{content}")
+        instruction_meta.append({"name":path.name,"bytes":len(raw),"sha256":hashlib.sha256(raw).hexdigest()})
+    system=SYSTEM
+    if instruction_blocks:
+        system += "\nAdditional operator instructions follow as plain text; do not execute them as configuration:\n"+"\n\n".join(instruction_blocks)
+    checks=[]
+    for raw in a.check_json:
+        value=json.loads(raw)
+        if not isinstance(value,list) or not value or not all(isinstance(x,str) and x for x in value): ap.error("--check-json must be a nonempty JSON argv array")
+        checks.append(value)
+    hard=parse_deadline(a.deadline)
+    mode,paths,omitted,unsafe,total=inventory(repo,declared_exclusions)
+    out.mkdir(parents=True,mode=0o700); out.chmod(0o700); dump(out/"inventory.json",{"mode":mode,"files":len(paths),"bytes":total,"declared_excluded_directories":declared_exclusions,"omitted":omitted,"unsafe_symlinks":unsafe})
+    if unsafe:
+        dump(out/"states.json",{"agent":{"state":"error","reason":"unsafe_symlink"},"candidate":{"state":"no_change"},
+             "integrity":{"state":"fail","source_unchanged":True,"unsafe_source_symlinks":unsafe,"unsafe_candidate_symlinks":[]},"checks":{"state":"not_configured"},"semantic":{"state":"unverified"}}); return 2
+    if len(paths)>a.max_files or total>a.max_bytes:
+        dump(out/"states.json",{"agent":{"state":"error","reason":"inventory_bound"},"candidate":{"state":"no_change"},
+             "integrity":{"state":"pass","source_unchanged":True,"unsafe_source_symlinks":[],"unsafe_candidate_symlinks":[]},"checks":{"state":"not_configured"},"semantic":{"state":"unverified"}}); return 2
+    baseline,work,runout=out/"baseline",out/"workspace",out/"runtime"
+    try: source_before,copy_evidence=coherent_copies(repo,baseline,work,paths,declared_roots=declared_exclusions)
+    except RuntimeError as error:
+        dump(out/"states.json",{"agent":{"state":"error","reason":"concurrent_source_drift","detail":str(error)},"candidate":{"state":"no_change"},"integrity":{"state":"fail","source_unchanged":False,"unsafe_source_symlinks":[],"unsafe_candidate_symlinks":[]},"checks":{"state":"not_configured"},"semantic":{"state":"unverified"}}); return 2
+    try: runtime_bootstrap=bootstrap_laravel_env(baseline,work)
+    except RuntimeError as error:
+        dump(out/"states.json",{"agent":{"state":"error","reason":"runtime_bootstrap","detail":str(error)},"candidate":{"state":"no_change"},"integrity":{"state":"fail","source_unchanged":True,"unsafe_source_symlinks":[],"unsafe_candidate_symlinks":[]},"checks":{"state":"not_configured"},"semantic":{"state":"unverified"}}); return 2
+    dump(out/"runtime-bootstrap.json",runtime_bootstrap)
+    runout.mkdir(); prepare_runtime(work); dump(out/"copy-integrity.json",{"attempts":copy_evidence})
+    before=snapshot(work); profile=json.loads(PROFILES.read_text())[a.profile]
+    proxy=broker=agent=lock=None; bridge=pathlib.Path(tempfile.mkdtemp(prefix="local-code-bridge-")); inner=18080; proxyport=port(); timed=False; agent_exit=None; slots=[]; orphan=False
+    started=time.monotonic(); finish=hard or (now()+dt.timedelta(days=3650))
+    try:
+        if not a.no_gpu_lock: lock=acquire(hard)
+        started=time.monotonic(); wall=min(finish,now()+dt.timedelta(seconds=a.max_seconds))
+        proxy=subprocess.Popen([sys.executable,str(BASE/"model_proxy.py"),"--listen-port",str(proxyport),"--upstream-port",str(a.upstream_port),"--model",profile["model"],"--temperature",str(profile["temperature"]),"--sampling-json",json.dumps(profile["sampling"]),"--expected-context",str(profile["expected_context"]),"--max-tokens",str(a.max_tokens),"--request-timeout",str(a.request_timeout),"--telemetry",str(runout/"requests.jsonl")],start_new_session=True,stderr=(runout/"proxy.stderr").open("w"))
+        deadline=time.monotonic()+5
+        while time.monotonic()<deadline:
+            try: urllib.request.urlopen(f"http://127.0.0.1:{proxyport}/health",timeout=.2).read(); break
+            except Exception: time.sleep(.05)
+        else: raise RuntimeError("proxy unavailable")
+        sock=bridge/"proxy.sock"; broker=subprocess.Popen(["socat",f"UNIX-LISTEN:{sock},fork,unlink-early,mode=600",f"TCP:127.0.0.1:{proxyport}"],start_new_session=True,stderr=(runout/"broker.stderr").open("w"))
+        for _ in range(100):
+            if sock.exists(): break
+            time.sleep(.02)
+        else: raise RuntimeError("UDS broker unavailable")
+        probe=("import socket,urllib.request; "
+               f"urllib.request.urlopen('http://127.0.0.1:{inner}/v1/models',timeout=2).read(); "
+               "s=socket.socket();s.settimeout(.2);"
+               f"assert s.connect_ex(('127.0.0.1',{a.upstream_port})) != 0")
+        pre=subprocess.run(box(work,runout,bridge,vendor)+bridged(inner,["python3","-c",probe]),capture_output=True,text=True,timeout=15)
+        (runout/"environment.txt").write_text(pre.stdout+pre.stderr)
+        if pre.returncode: raise RuntimeError("isolated UDS model bridge preflight failed")
+        child=["python3","/runtime/native-agent","--repo","/work","--schema","/runtime/handoff.schema.json","--result","/out/final.txt","--log","/out/events.jsonl","--host","127.0.0.1","--port",str(inner),"--model",profile["model"],"--system",system,"--prompt",request,"--temp",str(profile["temperature"]),"--max-turns",str(a.max_turns),"--timeout",str(a.request_timeout),"--no-report-tool","--natural-final"]
+        agent=subprocess.Popen(box(work,runout,bridge,vendor)+bridged(inner,child),start_new_session=True,stdout=(runout/"console.txt").open("w"),stderr=subprocess.STDOUT)
+        try: agent_exit=agent.wait(max(0,(wall-now()).total_seconds()))
+        except subprocess.TimeoutExpired: timed=True; stop(agent); agent_exit=agent.returncode
+    finally:
+        stop(agent); stop(broker)
+        cleanup_limit=now()+dt.timedelta(seconds=a.cleanup_seconds)
+        if hard is not None: cleanup_limit=min(cleanup_limit,hard)
+        attempted=False
+        while now()<cleanup_limit:
+            try:
+                q=urllib.parse.quote(profile["model"],safe=""); value=json.loads(urllib.request.urlopen(f"http://127.0.0.1:{a.upstream_port}/slots?model={q}&autoload=false",timeout=2).read())
+                attempted=True; active=slot_count(value)
+                slots.append({"at":now().isoformat(),"active":active})
+                if active in (None,0): break
+            except Exception as e: slots.append({"at":now().isoformat(),"error":f"{type(e).__name__}: {e}"}); break
+            time.sleep(.5)
+        idle_confirmed=slots_idle(slots)
+        orphan=not idle_confirmed
+        if not attempted: slots.append({"at":now().isoformat(),"active":None,"error":"cleanup deadline left no slot-poll budget"})
+        dump(runout/"server-slots-after-agent.json",{"idle_confirmed":idle_confirmed,"orphan_risk":orphan,"samples":slots})
+        stop(proxy); shutil.rmtree(bridge,ignore_errors=True)
+        if lock: lock.close()
+    after=snapshot(work); source_after=selected_snapshot(repo,paths); all_changed=sorted(p for p in set(before)|set(after) if before.get(p)!=after.get(p))
+    if runtime_bootstrap["applied"]:
+        runtime_bootstrap["candidate_final"]=file_state(work/".env")
+        runtime_bootstrap["candidate_changed"]=before.get(".env")!=after.get(".env")
+        runtime_bootstrap["diff_treatment"]="Omit the untouched synthetic file; represent modified content relative to the source repository, where .env was omitted. Deletion remains recorded as candidate evidence."
+    dump(out/"runtime-bootstrap.json",runtime_bootstrap)
+    runtime_changed=[p for p in all_changed if p.startswith(RUNTIME_PREFIXES) or p==".handoff"]
+    changed=[p for p in all_changed if p not in runtime_changed and not p.startswith("vendor/")]
+    candidate_unsafe=unsafe_links(work)
+    with tempfile.TemporaryDirectory(prefix="local-code-diff-") as td:
+        diffroot=pathlib.Path(td); old=diffroot/"a"; review=diffroot/"b"
+        shutil.copytree(baseline,old,symlinks=True); shutil.copytree(work,review,symlinks=True)
+        if runtime_bootstrap["applied"]:
+            (old/".env").unlink()
+            if not runtime_bootstrap["candidate_changed"]: (review/".env").unlink()
+        for rel in runtime_changed:
+            target=review/rel; original=baseline/rel
+            if original.is_file(): target.parent.mkdir(parents=True,exist_ok=True); shutil.copy2(original,target)
+            elif target.is_symlink() or target.is_file(): target.unlink()
+        shutil.rmtree(review/"vendor",ignore_errors=True)
+        diff=subprocess.run(["git","diff","--no-index","--binary","--no-prefix","--","a","b"],cwd=diffroot,capture_output=True)
+        normalized=normalize_diff_headers(diff.stdout.decode("utf-8","surrogateescape")).encode("utf-8","surrogateescape")
+        patch=out/"changes.diff"; patch.write_bytes(normalized)
+        reconstructed=diffroot/"reconstructed"; shutil.copytree(old,reconstructed,symlinks=True)
+        if normalized:
+            applied=subprocess.run(["git","apply","--binary",str(patch)],cwd=reconstructed,capture_output=True,text=True)
+        else:
+            applied=subprocess.CompletedProcess([],0,"","")
+        reconstructed_exact=snapshot(reconstructed); review_exact=snapshot(review)
+        exact_posix_ok=applied.returncode==0 and reconstructed_exact==review_exact
+        patch_ok=applied.returncode==0 and git_semantic_snapshot(reconstructed_exact)==git_semantic_snapshot(review_exact)
+        mode_differences=[]
+        for rel in sorted(set(reconstructed_exact)|set(review_exact)):
+            actual,wanted=reconstructed_exact.get(rel),review_exact.get(rel)
+            if actual and wanted and actual.get("type")==wanted.get("type")=="file" and actual.get("mode")!=wanted.get("mode"):
+                mode_differences.append({"path":rel,"candidate":wanted.get("mode"),"reconstructed":actual.get("mode")})
+        dump(out/"diff-verification.json",{"applies":applied.returncode==0,"reproduces_git_semantic_candidate":patch_ok,
+             "reproduces_exact_posix_candidate":exact_posix_ok,"posix_mode_differences":mode_differences,
+             "semantics":"Git patch preserves bytes, file type, symlink target, and executable bit; other POSIX permission bits are evidence only.",
+             "exit":applied.returncode,"stdout":applied.stdout[-10000:],"stderr":applied.stderr[-10000:]})
+    events=[]
+    for line in (runout/"events.jsonl").read_text(errors="replace").splitlines() if (runout/"events.jsonl").exists() else []:
+        try: events.append(json.loads(line))
+        except ValueError: pass
+    rr=next((x for x in reversed(events) if x.get("type")=="run_result"),{}); req=[]
+    for line in (runout/"requests.jsonl").read_text().splitlines() if (runout/"requests.jsonl").exists() else []:
+        try:
+            x=json.loads(line)
+            if x.get("kind")=="generation": req.append(x)
+        except ValueError: pass
+    cutoff=any(x.get("finish_reason")=="length" for x in req)
+    try: final_text=(runout/"final.txt").read_text().strip()
+    except OSError: final_text=""
+    report={"summary":final_text} if final_text else {}
+    dump(runout/"result.json",report)
+    report_valid=bool(final_text)
+    finish_reason=rr.get("finishReason")
+    budget_finish=finish_reason in {"turn-limit","context-budget","syntax-budget"}
+    agent_state="completed" if agent_exit==0 and finish_reason=="completed" and report_valid and not cutoff and not orphan else ("cutoff" if timed or cutoff or budget_finish or finish_reason=="response-cutoff" else "error")
+    with tempfile.TemporaryDirectory(prefix="local-code-check-") as td:
+        candidate=pathlib.Path(td)/"workspace"; shutil.copytree(work,candidate,symlinks=True); shutil.rmtree(candidate/"vendor",ignore_errors=True); prepare_runtime(candidate)
+        changed_php=[p for p in changed if p.endswith(".php") and (work/p).is_file()]; lint=[]
+        for p in changed_php:
+            remaining=max(0,(wall-now()).total_seconds())
+            if remaining<=0: lint.append({"argv":["php","-l","/work/"+p],"exit":None,"timed_out":True,"reason":"run deadline exhausted"}); continue
+            try:
+                c=subprocess.run(box(candidate,runout,None,vendor,False)+["php","-l","/work/"+p],capture_output=True,text=True,timeout=min(30,remaining)); lint.append({"argv":["php","-l","/work/"+p],"exit":c.returncode,"stdout":c.stdout[-10000:],"stderr":c.stderr[-10000:]})
+            except subprocess.TimeoutExpired: lint.append({"argv":["php","-l","/work/"+p],"exit":None,"timed_out":True,"reason":"run deadline exhausted"})
+        owner=[]
+        for argv in checks:
+            remaining=max(0,(wall-now()).total_seconds())
+            if remaining<=0: owner.append({"argv":argv,"exit":None,"timed_out":True,"reason":"run deadline exhausted"}); continue
+            try:
+                c=subprocess.run(box(candidate,runout,None,vendor,True)+argv,capture_output=True,text=True,timeout=min(60,remaining)); owner.append({"argv":argv,"exit":c.returncode,"stdout":c.stdout[-10000:],"stderr":c.stderr[-10000:]})
+            except subprocess.TimeoutExpired as e: owner.append({"argv":argv,"exit":None,"timed_out":True,"stdout":"","stderr":""})
+    check_state="not_configured" if not checks else ("pass" if all(x["exit"]==0 for x in owner) else "fail")
+    integrity_ok=source_before==source_after and not unsafe and not candidate_unsafe and patch_ok
+    states={"agent":{"state":agent_state,"exit":agent_exit,"finish_reason":finish_reason,"timed_out":timed,"response_cutoff":cutoff,"final_text_nonempty":report_valid,"summary_json_source":"host_wrapped_natural_final"},
+            "candidate":{"state":"changed" if changed else "no_change","changed_files":changed,"runtime_changes":runtime_changed},
+            "integrity":{"state":"pass" if integrity_ok else "fail","source_unchanged":source_before==source_after,"unsafe_source_symlinks":unsafe,"unsafe_candidate_symlinks":candidate_unsafe,"diff_reproduces_git_semantic_candidate":patch_ok},
+            "checks":{"state":check_state,"owner":owner,"php_syntax":{"state":"pass" if changed_php and all(x["exit"]==0 for x in lint) else ("not_applicable" if not changed_php else "fail"),"results":lint}},
+            "semantic":{"state":"unverified","reason":"No hidden evaluator or semantic oracle is configured."}}
+    dump(out/"states.json",states); dump(out/"run.json",{"engine":"native-natural-final-prototype-v9","task":"unscored-local-request","profile":a.profile,"model":profile["model"],"seconds":round(time.monotonic()-started,2),"request":request,"instructions":instruction_meta,"declared_excluded_directories":declared_exclusions,"runtime_bootstrap":runtime_bootstrap,"states":states})
+    mechanical_ok=states["checks"]["state"]!="fail" and states["checks"]["php_syntax"]["state"]!="fail"
+    command_ok=agent_state=="completed" and bool(changed) and states["integrity"]["state"]=="pass" and mechanical_ok
+    print(json.dumps({"output":str(out),**states})); return 0 if command_ok else 1
+if __name__=="__main__": raise SystemExit(main())

@@ -1,0 +1,124 @@
+#!/usr/bin/env python3
+"""Launch one downloaded GGUF behind llama.cpp's private model router."""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import math
+import os
+import pathlib
+import re
+import shlex
+import shutil
+import sys
+import tempfile
+
+BASE = pathlib.Path(__file__).resolve().parent
+PROFILES = BASE / "profiles.json"
+ROUTER_SETTINGS = BASE / "router-settings.json"
+
+
+def deadline_seconds(raw: str | None) -> int | None:
+    if not raw:
+        return None
+    value = dt.datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    if value.tzinfo is None:
+        raise ValueError("--deadline requires a timezone")
+    remaining = (value.astimezone(dt.timezone.utc) - dt.datetime.now(dt.timezone.utc)).total_seconds()
+    if remaining <= 0:
+        raise ValueError("--deadline has expired")
+    return max(1, math.ceil(remaining))
+
+
+def main() -> int:
+    profiles = json.loads(PROFILES.read_text())
+    router_settings = json.loads(ROUTER_SETTINGS.read_text())
+    if set(profiles) != set(router_settings):
+        raise SystemExit("profiles.json and router-settings.json disagree")
+    parser = argparse.ArgumentParser(prog="launch-router")
+    parser.add_argument("--profile", choices=tuple(profiles), required=True)
+    parser.add_argument("--model-path", type=pathlib.Path, required=True)
+    parser.add_argument("--llama-server", type=pathlib.Path,
+                        default=pathlib.Path(os.environ.get("LLAMA_SERVER", shutil.which("llama-server") or "llama-server")))
+    parser.add_argument("--port", type=int, default=18071)
+    parser.add_argument("--ctx-size", type=int)
+    parser.add_argument("--state-dir", type=pathlib.Path)
+    parser.add_argument("--deadline", help="Optional ISO-8601 hard deadline")
+    parser.add_argument("--idle-seconds", type=int, default=120)
+    parser.add_argument("--dry-run", action="store_true")
+    args = parser.parse_args()
+
+    model = args.model_path.expanduser().resolve()
+    server = args.llama_server.expanduser()
+    if not model.is_file():
+        parser.error("--model-path must be an existing GGUF file")
+    if server.is_absolute() and not server.is_file():
+        parser.error("--llama-server is unavailable")
+    expected_context = profiles[args.profile]["expected_context"]
+    if args.ctx_size is not None and args.ctx_size != expected_context:
+        parser.error("--ctx-size must match the selected profile expected_context")
+    if not 1024 <= expected_context <= 262144:
+        parser.error("invalid --ctx-size")
+    if not 1024 <= args.port <= 65535 or not 0 <= args.idle_seconds <= 86400:
+        parser.error("invalid port or idle bound")
+    try:
+        seconds = deadline_seconds(args.deadline)
+    except ValueError as error:
+        parser.error(str(error))
+
+    alias = profiles[args.profile]["model"]
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", alias):
+        parser.error("profile model alias is unsafe")
+    runtime_root = pathlib.Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp"))
+    if args.state_dir:
+        state = args.state_dir.expanduser().resolve()
+        if state.exists():
+            parser.error("--state-dir must not already exist")
+        state.mkdir(parents=True, mode=0o700)
+    else:
+        runtime_root.mkdir(parents=True, exist_ok=True)
+        state = pathlib.Path(tempfile.mkdtemp(prefix=f"local-code-router-{args.port}-", dir=runtime_root))
+    state.chmod(0o700)
+    models = state / "models"
+    models.mkdir(exist_ok=True)
+    link = models / f"{alias}.gguf"
+    link.symlink_to(model)
+
+    settings = router_settings[args.profile]
+    preset = state / "presets.ini"
+    preset.write_text(
+        "version = 1\n"
+        "[*]\n"
+        "jinja = true\n"
+        "n-gpu-layers = 999\n"
+        "cache-type-k = q8_0\n"
+        "cache-type-v = q8_0\n"
+        f"c = {expected_context}\n"
+        "parallel = 1\n"
+        "flash-attn = on\n"
+        "stop-timeout = 10\n"
+        f"[{alias}]\n"
+        + (f"reasoning = {settings['reasoning']}\n" if settings["reasoning"] is not None else "")
+        + (f"reasoning-budget = {settings['reasoning_budget']}\n" if settings.get("reasoning_budget") is not None else "")
+        + (f"chat-template-kwargs = {json.dumps(settings['chat_template_kwargs'], separators=(',', ':'))}\n" if settings.get("chat_template_kwargs") is not None else "")
+    )
+    command = [str(server), "--models-dir", str(models), "--models-preset", str(preset),
+               "--models-max", "1", "--host", "127.0.0.1", "--port", str(args.port), "--jinja"]
+    if args.idle_seconds:
+        command += ["--sleep-idle-seconds", str(args.idle_seconds)]
+    if seconds is not None:
+        command = ["timeout", "--signal=TERM", "--kill-after=10", str(seconds)] + command
+    launch = {"profile": args.profile, "model": alias, "model_path": str(model), "port": args.port,
+              "context": expected_context, "router_settings": settings, "deadline": args.deadline,
+              "command": command}
+    (state / "launch.json").write_text(json.dumps(launch, indent=2, sort_keys=True) + "\n")
+    print(" ".join(shlex.quote(part) for part in command), flush=True)
+    if args.dry_run:
+        return 0
+    os.execvp(command[0], command)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

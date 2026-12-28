@@ -1,0 +1,15 @@
+{
+  "source": "local-agent-lab/2026-09-11/portable-v10",
+  "source_manifest_sha256": "b467c6cb55c2ac005efa57ab38f3f8e62abb6fcbd8101bd7ed0551f43fc9d316",
+  "copied_files_sha256": {
+    "local-code": "011f5a5bacbf9d4ddb3b83e8160e11ad227eb573f5a7d9d396c59bff9ad84db5",
+    "launch-router": "50cab9eaed3073fd71681141eb63e08717cfacc5c8daaa51cada01dacb084a6e",
+    "model_proxy.py": "a4e97ce5bd5489a87251ba46d55deeddd59a9a809a147a6169f86d9aebe60b26",
+    "profiles.json": "7981809fd3705a034abe72db7e604f831f1ba0976a25e626326838ef774e92a6",
+    "router-settings.json": "3483224162ea80ad6c1e26811401febd00bb3bd848e616b6bcaed99ca2bef9b4",
+    "runtime/native-agent": "a07ea7cbc7670729c9a7de794be5eb100ca2de0c53dc2c3e3cf4572c6a05f1ce",
+    "runtime/handoff.schema.json": "6baa6562c29adf2418e1109c381c6d958f238aeefb06d35c6f7e9fc1bbc34593",
+    "runtime/schema-typedef": "5a112c87202d0646d0bd83ab6120edb91287120e9a9b2df7de053e8506388fad",
+    "runtime/symbols": "37afa6e0aecf4744e129f6835d616655093688b1b3e9a4066737e8eca3cef8ae"
+  }
+}
