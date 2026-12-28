@@ -8,9 +8,13 @@ namespace Bench\Fixture\Orders;
 final class Address
 {
     private string $line1;
+
     private string $line2;
+
     private string $city;
+
     private string $postcode;
+
     private string $country;
 
     public function __construct(string $line1, string $city, string $postcode, string $country, string $line2 = '')

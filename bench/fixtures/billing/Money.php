@@ -7,9 +7,7 @@ namespace Bench\Fixture\Billing;
  */
 final class Money
 {
-    public function __construct(private int $cents)
-    {
-    }
+    public function __construct(private int $cents) {}
 
     public function cents(): int
     {

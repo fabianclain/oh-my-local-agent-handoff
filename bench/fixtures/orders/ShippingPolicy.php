@@ -45,7 +45,9 @@ final class FlatShipping implements ShippingPolicy
 final class PerItemShipping implements ShippingPolicy
 {
     private int $perItem;
+
     private int $internationalSurcharge;
+
     private string $homeCountry;
 
     public function __construct(int $perItem, int $internationalSurcharge, string $homeCountry)

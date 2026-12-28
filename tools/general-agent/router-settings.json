@@ -1,0 +1,96 @@
+{
+  "gpt-oss-baseline": {
+    "reasoning": null
+  },
+  "ornith-recommended": {
+    "reasoning": "on",
+    "chat_template_kwargs": {
+      "enable_thinking": true
+    }
+  },
+  "omnicoder-q6": {
+    "reasoning": "off",
+    "chat_template_kwargs": {
+      "enable_thinking": false
+    }
+  },
+  "qwen3-14b-q4": {
+    "reasoning": "on",
+    "chat_template_kwargs": {
+      "enable_thinking": true
+    }
+  },
+  "ornith-q6-32k": {
+    "reasoning": "on",
+    "chat_template_kwargs": {
+      "enable_thinking": true
+    }
+  },
+  "ornith-q8-32k": {
+    "reasoning": "on",
+    "chat_template_kwargs": {
+      "enable_thinking": true
+    }
+  },
+  "gpt-oss-32k": {
+    "reasoning": null
+  },
+  "ornith-q6-direct": {
+    "reasoning": "off",
+    "chat_template_kwargs": {
+      "enable_thinking": false
+    }
+  },
+  "ornith-q6-budget512": {
+    "reasoning": "on",
+    "reasoning_budget": 512,
+    "chat_template_kwargs": {
+      "enable_thinking": true
+    }
+  },
+  "qwen3-14b-direct": {
+    "reasoning": "off",
+    "chat_template_kwargs": {
+      "enable_thinking": false
+    }
+  },
+  "qwen35-q6": {
+    "reasoning": "on",
+    "chat_template_kwargs": {
+      "enable_thinking": true
+    }
+  },
+  "qwen35-q6-direct": {
+    "reasoning": "off",
+    "chat_template_kwargs": {
+      "enable_thinking": false
+    }
+  },
+  "gpt-oss-96k": {
+    "reasoning": null
+  },
+  "ornith-q8-128k": {
+    "reasoning": "on",
+    "chat_template_kwargs": {
+      "enable_thinking": true
+    }
+  },
+  "ornith-q6-direct-128k": {
+    "reasoning": "off",
+    "chat_template_kwargs": {
+      "enable_thinking": false
+    }
+  },
+  "omnicoder-q6-128k": {
+    "reasoning": "off",
+    "chat_template_kwargs": {
+      "enable_thinking": false
+    }
+  },
+  "qwen35-q6-128k": {
+    "reasoning": "on",
+    "chat_template_kwargs": {
+      "enable_thinking": true
+    }
+  }
+}

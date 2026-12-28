@@ -8,8 +8,11 @@ namespace Bench\Fixture\Orders;
 final class LineItem
 {
     private string $sku;
+
     private string $description;
+
     private int $quantity;
+
     private Money $unitPrice;
 
     public function __construct(string $sku, string $description, int $quantity, Money $unitPrice)

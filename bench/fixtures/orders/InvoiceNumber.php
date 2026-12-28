@@ -8,6 +8,7 @@ namespace Bench\Fixture\Orders;
 final class InvoiceNumber
 {
     private int $year;
+
     private int $sequence;
 
     public function __construct(int $year, int $sequence)

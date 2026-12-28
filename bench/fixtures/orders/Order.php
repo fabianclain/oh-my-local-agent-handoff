@@ -12,9 +12,12 @@ namespace Bench\Fixture\Orders;
 final class Order
 {
     private string $reference;
+
     /** @var list<LineItem> */
     private array $lines = [];
+
     private TaxPolicy $taxPolicy;
+
     private string $currency;
 
     public function __construct(string $reference, TaxPolicy $taxPolicy, string $currency = 'EUR')

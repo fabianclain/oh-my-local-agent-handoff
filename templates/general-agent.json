@@ -1,0 +1,6 @@
+{
+  "profile": "omnicoder-q6-128k",
+  "exclude_dirs": [],
+  "instructions": "This is a Laravel/PHP project. Read applicable project conventions, inspect source before dependencies, and make the smallest correct change. Run new tests together with the existing test family. Avoid global test helper names that collide with other test files. Keep scratch experiments under /tmp. Do not weaken tests or change test configuration to hide failures. Report only checks actually run.",
+  "checks": []
+}

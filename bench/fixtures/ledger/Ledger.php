@@ -18,9 +18,7 @@ final class Ledger
 
     private int $balance = 0;
 
-    public function __construct(private readonly string $currency)
-    {
-    }
+    public function __construct(private readonly string $currency) {}
 
     public function currency(): string
     {

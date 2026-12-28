@@ -1,4 +1,5 @@
 <?php
+
 // Fuzz one candidate Proration against a reference implementation of the plan's own words.
 //
 // The plan's six acceptance criteria test six hand-picked cases. The question this answers is a
@@ -11,12 +12,17 @@
 //                to the largest remainder (f*d) mod D, ties going to the line added first.
 
 $dir = $argv[1];
-foreach (glob("$dir/*.php") as $f) { require_once $f; }
+foreach (glob("$dir/*.php") as $f) {
+    require_once $f;
+}
 use Bench\Fixture\Billing as B;
 
-function reference(array $lines, int $D): array {
+function reference(array $lines, int $D): array
+{
     // $lines: [name, fee, activeDays]
-    $sum = 0; $floors = []; $rems = [];
+    $sum = 0;
+    $floors = [];
+    $rems = [];
     foreach ($lines as $idx => [$name, $f, $d]) {
         $prod = $f * $d;
         $sum += $prod;
@@ -29,16 +35,23 @@ function reference(array $lines, int $D): array {
     $left = $subtotal - array_sum($floors);
     $order = array_keys($floors);
     usort($order, function ($a, $b) use ($rems) {
-        if ($rems[$a] !== $rems[$b]) { return $rems[$b] <=> $rems[$a]; }
+        if ($rems[$a] !== $rems[$b]) {
+            return $rems[$b] <=> $rems[$a];
+        }
+
         return $a <=> $b;                       // added first wins
     });
     $alloc = $floors;
-    for ($k = 0; $k < $left; $k++) { $alloc[$order[$k % count($order)]]++; }
+    for ($k = 0; $k < $left; $k++) {
+        $alloc[$order[$k % count($order)]]++;
+    }
+
     return [$subtotal, $alloc];
 }
 
 mt_srand(20260811);
-$failures = 0; $checked = 0;
+$failures = 0;
+$checked = 0;
 for ($trial = 0; $trial < 4000; $trial++) {
     $D = mt_rand(1, 31);
     $n = mt_rand(1, 5);
@@ -55,16 +68,23 @@ for ($trial = 0; $trial < 4000; $trial++) {
 
     [$wantSub, $wantAllocIdx] = reference($spec, $D);
     $want = [];
-    foreach ($spec as $idx => [$name, , ]) { $want[$name] = $wantAllocIdx[$idx]; }
+    foreach ($spec as $idx => [$name]) {
+        $want[$name] = $wantAllocIdx[$idx];
+    }
 
     try {
         $pr = $invoice->proration();
         $gotSub = $pr->subtotal()->cents();
         $gotAlloc = [];
-        foreach ($pr->allocation() as $name => $money) { $gotAlloc[$name] = $money->cents(); }
-    } catch (\Throwable $e) {
+        foreach ($pr->allocation() as $name => $money) {
+            $gotAlloc[$name] = $money->cents();
+        }
+    } catch (Throwable $e) {
         $failures++;
-        if ($failures <= 3) { echo "  THREW  D=$D " . json_encode($spec) . " : " . $e->getMessage() . "\n"; }
+        if ($failures <= 3) {
+            echo "  THREW  D=$D ".json_encode($spec).' : '.$e->getMessage()."\n";
+        }
+
         continue;
     }
     $checked++;
@@ -72,10 +92,10 @@ for ($trial = 0; $trial < 4000; $trial++) {
     if ($gotSub !== $wantSub || $gotAlloc !== $want) {
         $failures++;
         if ($failures <= 3) {
-            echo "  DIFFER D=$D lines=" . json_encode($spec) . "\n";
+            echo "  DIFFER D=$D lines=".json_encode($spec)."\n";
             echo "         subtotal want $wantSub got $gotSub\n";
-            echo "         alloc    want " . json_encode($want) . "\n";
-            echo "                  got  " . json_encode($gotAlloc) . "\n";
+            echo '         alloc    want '.json_encode($want)."\n";
+            echo '                  got  '.json_encode($gotAlloc)."\n";
         }
     }
 }

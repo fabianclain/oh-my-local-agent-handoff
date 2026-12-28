@@ -12,6 +12,7 @@ namespace Bench\Fixture\Orders;
 final class PricingRules
 {
     private string $homeCountry;
+
     /** @var array<string, float> */
     private array $tierTaxRates;
 
@@ -33,7 +34,7 @@ final class PricingRules
     public function taxPolicyFor(Customer $customer): TaxPolicy
     {
         if ($customer->isTaxExempt()) {
-            return new ZeroTax();
+            return new ZeroTax;
         }
 
         return new FlatRateTax($this->taxRateFor($customer));
@@ -47,7 +48,7 @@ final class PricingRules
     public function shippingPolicyFor(Customer $customer, int $itemCount): ShippingPolicy
     {
         if ($customer->isAtLeast(Customer::TIER_PARTNER)) {
-            return new FreeShipping();
+            return new FreeShipping;
         }
 
         if ($itemCount >= 10) {

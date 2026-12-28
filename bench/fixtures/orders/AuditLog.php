@@ -12,6 +12,7 @@ final class AuditLog
 {
     /** @var list<array{event: string, detail: string, sequence: int}> */
     private array $entries = [];
+
     private int $sequence = 0;
 
     public function record(string $event, string $detail = ''): void

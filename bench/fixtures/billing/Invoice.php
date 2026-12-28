@@ -10,9 +10,7 @@ final class Invoice
     /** @var list<Subscription> */
     private array $lines = [];
 
-    public function __construct(private Period $billing)
-    {
-    }
+    public function __construct(private Period $billing) {}
 
     public function addLine(Subscription $line): void
     {

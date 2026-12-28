@@ -1233,10 +1233,50 @@ if grep -q 'pgrep -x "llama-server"' "$REPO/tools/llamacpp-serve"; then
 else
     fail "cmd_stop matches \$LLAMA_SERVER again — changing builds orphans the running server"
 fi
-if grep -q 'serving_path" != "\$gguf' "$REPO/tools/llamacpp-serve"; then
+if grep -q 'serving_resolved" != "\$expected_path' "$REPO/tools/llamacpp-serve"; then
     pass "start verifies which model the port is actually serving"
 else
     fail "start accepts any answer on the port — a stale server passes for a new one"
+fi
+
+# --- router mode advertises stable IDs without overcommitting the single GPU -------------------
+ROUTER_TEST="$SANDBOX/llamacpp-router"
+mkdir -p "$ROUTER_TEST/source"
+touch "$ROUTER_TEST/source/gpt.gguf" "$ROUTER_TEST/source/lfm.gguf" \
+    "$ROUTER_TEST/source/gemma.gguf" "$ROUTER_TEST/source/ornith15.gguf"
+ROUTER_OUT="$(
+    LLAMA_SERVER=/bin/echo \
+    LLAMACPP_IGNORE_UNIT=1 \
+    LLAMACPP_STATE="$ROUTER_TEST/state" \
+    LLAMACPP_ROUTER_MODELS_DIR="$ROUTER_TEST/models" \
+    LLAMACPP_ROUTER_PRESET="$ROUTER_TEST/models.ini" \
+    GPTOSS_GGUF="$ROUTER_TEST/source/gpt.gguf" \
+    LFM_GGUF="$ROUTER_TEST/source/lfm.gguf" \
+    GEMMA4_V2_GGUF="$ROUTER_TEST/source/gemma.gguf" \
+    ORNITH15_GGUF="$ROUTER_TEST/source/ornith15.gguf" \
+    "$REPO/tools/llamacpp-serve" foreground-router
+)"
+if grep -q -- '--models-max 1 --models-autoload' <<<"$ROUTER_OUT" &&
+   grep -q -- '--jinja --ui' <<<"$ROUTER_OUT" &&
+   grep -q -- '--tools all --tools-runtime docker:alpine:3.23' <<<"$ROUTER_OUT" &&
+   grep -q -- "--models-dir $ROUTER_TEST/models" <<<"$ROUTER_OUT" &&
+   [[ -L "$ROUTER_TEST/models/gpt-oss-20b.gguf" ]] &&
+   [[ -L "$ROUTER_TEST/models/lfm2.5-8b.gguf" ]] &&
+   [[ -L "$ROUTER_TEST/models/gemma4-v2.gguf" ]] &&
+   [[ -L "$ROUTER_TEST/models/ornith-1.5-9b.gguf" ]]; then
+    pass "llamacpp router exposes stable model IDs, one-model residency and sandboxed tools"
+else
+    fail "llamacpp router model or sandboxed-tool arguments are incomplete"
+fi
+if grep -q '^\[gpt-oss-20b\]$' "$ROUTER_TEST/models.ini" &&
+   grep -A1 '^\[gpt-oss-20b\]$' "$ROUTER_TEST/models.ini" | grep -q 'c = 98304' &&
+   grep -A1 '^\[lfm2.5-8b\]$' "$ROUTER_TEST/models.ini" | grep -q 'c = 32768' &&
+   grep -A1 '^\[gemma4-v2\]$' "$ROUTER_TEST/models.ini" | grep -q 'c = 32768' &&
+   grep -A2 '^\[ornith-1.5-9b\]$' "$ROUTER_TEST/models.ini" | grep -q 'c = 131072' &&
+   grep -A2 '^\[ornith-1.5-9b\]$' "$ROUTER_TEST/models.ini" | grep -q 'flash-attn = on'; then
+    pass "llamacpp router writes conservative per-model context presets"
+else
+    fail "llamacpp router context presets are missing or unsafe"
 fi
 
 # --- replay accepted a conversation with no room to answer ---------------------------------------

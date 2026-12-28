@@ -8,6 +8,7 @@ namespace Bench\Fixture\Orders;
 final class Money
 {
     private int $amount;
+
     private string $currency;
 
     public function __construct(int $amount, string $currency = 'EUR')

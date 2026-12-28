@@ -11,14 +11,21 @@ namespace Bench\Fixture\Orders;
 final class Customer
 {
     public const TIER_STANDARD = 'standard';
+
     public const TIER_BUSINESS = 'business';
+
     public const TIER_PARTNER = 'partner';
 
     private string $id;
+
     private string $name;
+
     private string $tier;
+
     private Address $billing;
+
     private ?Address $shipping;
+
     private bool $taxExempt;
 
     public function __construct(

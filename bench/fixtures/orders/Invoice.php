@@ -12,8 +12,11 @@ namespace Bench\Fixture\Orders;
 final class Invoice
 {
     private InvoiceNumber $number;
+
     private Order $order;
+
     private Customer $customer;
+
     private ShippingPolicy $shipping;
 
     public function __construct(InvoiceNumber $number, Order $order, Customer $customer, ShippingPolicy $shipping)

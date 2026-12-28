@@ -11,8 +11,7 @@ final class Subscription
         private string $name,
         private Money $monthlyFee,
         private Period $active,
-    ) {
-    }
+    ) {}
 
     public function name(): string
     {
